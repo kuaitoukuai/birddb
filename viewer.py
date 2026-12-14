@@ -410,6 +410,61 @@ input[type=number]{width:64px}
 #knowDetail .case .creason{color:var(--fg2);font-size:11.5px;margin-top:3px}
 #knowDetail .case .cprev{color:var(--fg3);font-size:10.5px;margin-top:3px}
 #knowDetail .empty2{color:var(--fg4);padding:40px;text-align:center}
+
+/* ---------- 物种相册 ---------- */
+#album{position:fixed;inset:0;background:#0008;z-index:72;display:none;
+       align-items:center;justify-content:center;backdrop-filter:blur(2px)}
+#album.show{display:flex}
+#albumBox{width:min(1280px,95vw);height:min(880px,92vh);background:var(--bg2);
+          border:1px solid var(--bd);border-radius:10px;display:flex;flex-direction:column;
+          overflow:hidden;box-shadow:0 20px 60px #0006}
+#albumBar{display:flex;gap:8px;align-items:center;padding:10px 14px;
+          border-bottom:1px solid var(--bd)}
+#albumBar .nm{font-weight:600;font-size:13.5px}
+#albumBar .dim{color:var(--fg3);font-size:11.5px}
+#albumBody{flex:1;overflow-y:auto;padding:14px}
+#albumBody::-webkit-scrollbar{width:9px}
+#albumBody::-webkit-scrollbar-thumb{background:var(--bd3);border-radius:5px}
+#albumGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:12px}
+.spcard{background:var(--card);border:1px solid var(--cardb);border-radius:9px;
+        overflow:hidden;cursor:pointer;transition:.12s}
+.spcard:hover{border-color:var(--acc);transform:translateY(-3px);box-shadow:0 8px 22px var(--shadow)}
+.spcard img{width:100%;aspect-ratio:4/3;object-fit:cover;display:block;background:var(--imgbg)}
+.spcard .info{padding:6px 8px}
+.spcard .nm{font-size:13px;font-weight:600;color:var(--fg)}
+.spcard .sci{font-size:10px;color:var(--fg3);font-style:italic;
+             overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.spcard .st{font-size:11px;color:var(--fg2);margin-top:2px}
+.spcard .en{font-size:10px;color:var(--fg3);margin-top:2px;
+            overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ---------- 统计报表 ---------- */
+#report{position:fixed;inset:0;background:#0008;z-index:73;display:none;
+        align-items:center;justify-content:center;backdrop-filter:blur(2px)}
+#report.show{display:flex}
+#reportBox{width:min(1200px,94vw);height:min(860px,90vh);background:var(--bg2);
+           border:1px solid var(--bd);border-radius:10px;display:flex;flex-direction:column;
+           overflow:hidden;box-shadow:0 20px 60px #0006}
+#reportBar{display:flex;gap:8px;align-items:center;padding:10px 14px;
+           border-bottom:1px solid var(--bd)}
+#reportBar .nm{font-weight:600;font-size:13.5px}
+#reportBar .dim{color:var(--fg3);font-size:11.5px}
+#reportBody{flex:1;overflow-y:auto;padding:16px 20px}
+#reportBody::-webkit-scrollbar{width:9px}
+#reportBody::-webkit-scrollbar-thumb{background:var(--bd3);border-radius:5px}
+.rsum{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:18px}
+.rsum .k{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px 12px}
+.rsum .k .v{font-size:22px;font-weight:700;color:var(--fg)}
+.rsum .k .l{font-size:11px;color:var(--fg3);margin-top:2px}
+.rgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px}
+.rbox{background:var(--bg);border:1px solid var(--bd);border-radius:9px;padding:12px 14px}
+.rbox h3{margin:0 0 9px;font-size:12px;color:var(--fg3);letter-spacing:.4px;
+         text-transform:uppercase;font-weight:600}
+.rbar{display:flex;align-items:center;gap:8px;margin-bottom:5px;font-size:11.5px}
+.rbar .n{width:88px;color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rbar .t{flex:1;height:8px;background:var(--btn);border-radius:4px;overflow:hidden}
+.rbar .t i{display:block;height:100%;background:var(--acc);border-radius:4px}
+.rbar .v{width:46px;text-align:right;color:var(--fg3)}
 </style></head><body>
 
 <div id="app">
@@ -591,6 +646,90 @@ input[type=number]{width:64px}
         </div>
       </div>
 
+      <div class="grp"><label>生态属性</label>
+        <select id="f_ai_resident">
+          <option value="">居留型·不限</option>
+          <option value="留鸟">留鸟</option>
+          <option value="夏候鸟">夏候鸟</option>
+          <option value="冬候鸟">冬候鸟</option>
+          <option value="旅鸟">旅鸟</option>
+          <option value="迷鸟">迷鸟</option>
+        </select>
+        <div style="margin-top:5px">
+          <select id="f_ai_protect">
+            <option value="">保护级别·不限</option>
+            <option value="国家一级">国家一级</option>
+            <option value="国家二级">国家二级</option>
+            <option value="三有名录">三有名录</option>
+            <option value="无">无</option>
+          </select>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_rarity">
+            <option value="">少见度·不限</option>
+            <option value="常见">常见</option>
+            <option value="一般">一般</option>
+            <option value="少见">少见</option>
+            <option value="罕见">罕见</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grp"><label>摄影美学</label>
+        <div class="row">
+          <input type="number" id="f_aesthetic_min" placeholder="美学≥" min="0" max="100">
+          <span class="sep">·</span>
+          <input type="number" id="f_bgclean_min" placeholder="背景净≥" step="0.1" min="0" max="1">
+        </div>
+        <div class="chips">
+          <button data-aesnorm="95">Top 5%</button>
+          <button data-aesnorm="90">Top 10%</button>
+          <button data-aesnorm="80">Top 20%</button>
+          <button data-bestframe="1">组内最佳帧</button>
+          <button data-aesnorm="-1">清空</button>
+        </div>
+        <div class="chips" style="margin-top:5px">
+          <button data-aes="85">原始≥85</button><button data-aes="70">原始≥70</button>
+          <button data-aes="-1">清空原始</button>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_light">
+            <option value="">光线·不限</option>
+            <option value="顺光">顺光</option>
+            <option value="侧光">侧光</option>
+            <option value="逆光">逆光</option>
+            <option value="顶光">顶光</option>
+            <option value="阴天">阴天</option>
+            <option value="弱光">弱光</option>
+          </select>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_comp">
+            <option value="">构图·不限</option>
+            <option value="居中">居中</option>
+            <option value="黄金分割">黄金分割</option>
+            <option value="留白充分">留白充分</option>
+            <option value="太满">太满</option>
+            <option value="被裁切">被裁切</option>
+          </select>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_env">
+            <option value="">环境·不限</option>
+            <option value="纯背景">纯背景</option>
+            <option value="杂乱背景">杂乱背景</option>
+            <option value="有水">有水</option>
+            <option value="有植被">有植被</option>
+            <option value="有建筑">有建筑</option>
+            <option value="人工设施">人工设施</option>
+          </select>
+        </div>
+        <div class="chips" style="margin-top:5px">
+          <button data-has-extra2="1">已判生态/美学</button>
+          <button data-has-extra2="0">未判</button>
+        </div>
+      </div>
+
       <div class="grp"><label>动作 / 姿态</label>
         <select id="f_action">
           <option value="">不限</option>
@@ -692,6 +831,9 @@ input[type=number]{width:64px}
         <option value="arbstab">按 AI 自洽率</option>
         <option value="bdconf">按 birder 置信度</option>
         <option value="btconf">按 BirdTrace 置信度</option>
+        <option value="aes">按美学分（原始）</option>
+        <option value="aesnorm">按美学分（归一化）</option>
+        <option value="bgclean">按背景净度</option>
         <option value="head">按头部锐度</option>
         <option value="iso">按 ISO</option>
         <option value="name">按文件名</option>
@@ -704,6 +846,8 @@ input[type=number]{width:64px}
       </select>
       <button id="btn_export" title="把当前筛选结果导出 CSV">导出筛选结果</button>
       <button id="btn_know" title="查看鸟类识别知识库（AI 裁决沉淀的鉴别要点）">📚 知识库</button>
+      <button id="btn_album" title="按物种浏览：每个物种一张封面 + 统计">🖼 物种相册</button>
+      <button id="btn_report" title="全库统计报表：生态/美学/分布">📊 报表</button>
       <span class="stat" id="stat"></span>
     </div>
     <div id="content"><div class="grid" id="grid"></div><div id="pager"></div></div>
@@ -759,6 +903,29 @@ input[type=number]{width:64px}
     </div>
   </div>
 </div>
+<div id="album">
+  <div id="albumBox">
+    <div id="albumBar">
+      <span class="nm">🖼 物种相册</span>
+      <span class="dim" id="album_sub"></span>
+      <span style="flex:1"></span>
+      <input id="album_q" placeholder="搜索物种" style="width:150px">
+      <button id="album_close">关闭 ✕</button>
+    </div>
+    <div id="albumBody"><div id="albumGrid"></div></div>
+  </div>
+</div>
+<div id="report">
+  <div id="reportBox">
+    <div id="reportBar">
+      <span class="nm">📊 统计报表</span>
+      <span class="dim" id="report_sub"></span>
+      <span style="flex:1"></span>
+      <button id="report_close">关闭 ✕</button>
+    </div>
+    <div id="reportBody"></div>
+  </div>
+</div>
 <div id="toast"></div>
 
 <script>
@@ -783,9 +950,11 @@ const FILTERS = ['f_status','f_verdict','f_date_from','f_date_to','f_score_min',
   'f_iso_min','f_iso_max','f_shutter','f_group','f_q','f_online','f_order','f_size',
   'f_action','f_eye','f_head_min','f_head_max','f_has_pose',
   'f_has_arb','f_arb_vote','f_arb_conf_min','f_arb_stab_min',
-  'f_ai_age','f_ai_sex','f_ai_pose','f_ai_habitat','f_ai_quality'];
-// has_extra 没有下拉框，由 chips 按钮设置
-let HAS_EXTRA = '';
+  'f_ai_age','f_ai_sex','f_ai_pose','f_ai_habitat','f_ai_quality',
+  'f_ai_resident','f_ai_protect','f_ai_rarity','f_ai_light','f_ai_comp','f_ai_env',
+  'f_aesthetic_min','f_bgclean_min'];
+// has_extra / has_extra2 / 美学归一化 / 组内最佳帧 都由 chips 按钮设置，无下拉框
+let HAS_EXTRA = '', HAS_EXTRA2 = '', AESNORM = '', BEST_FRAME = '';
 
 function params(extra){
   const p = new URLSearchParams();
@@ -799,9 +968,15 @@ function params(extra){
     f_has_pose:'has_pose', f_has_arb:'has_arb', f_arb_vote:'arb_vote',
     f_arb_conf_min:'arb_conf_min', f_arb_stab_min:'arb_stab_min',
     f_ai_age:'ai_age', f_ai_sex:'ai_sex', f_ai_pose:'ai_pose',
-    f_ai_habitat:'ai_habitat', f_ai_quality:'ai_quality'};
+    f_ai_habitat:'ai_habitat', f_ai_quality:'ai_quality',
+    f_ai_resident:'ai_resident', f_ai_protect:'ai_protect', f_ai_rarity:'ai_rarity',
+    f_ai_light:'ai_light', f_ai_comp:'ai_comp', f_ai_env:'ai_env',
+    f_aesthetic_min:'aesthetic_min', f_bgclean_min:'bgclean_min'};
   for(const id in map){ const v=val(id); if(v!=='') p.set(map[id], v); }
   if(HAS_EXTRA) p.set('has_extra', HAS_EXTRA);
+  if(HAS_EXTRA2) p.set('has_extra2', HAS_EXTRA2);
+  if(AESNORM) p.set('aesnorm_min', AESNORM);
+  if(BEST_FRAME) p.set('best_frame', BEST_FRAME);
   if(extra) for(const k in extra) p.set(k, extra[k]);
   return p;
 }
@@ -1074,9 +1249,31 @@ function renderSpecies(d){
     h += e;
   }
 
+  // AI 生态属性 + 摄影美学（v9）
+  if(p.ai_extra2_at){
+    let g = '<h3 style="margin-top:10px">生态属性 · 摄影美学</h3>';
+    g += '<div class="spbox ens"><div class="t">生态属性（物种级）</div>'+
+      '<div class="t3" style="margin-top:3px">'+
+      '<span class="pill">'+esc(p.ai_resident||'—')+'</span>'+
+      '<span class="pill">'+esc(p.ai_protect||'—')+'</span>'+
+      '<span class="pill">'+esc(p.ai_rarity||'—')+'</span></div>'+
+      (p.ai_protect && p.ai_protect!=='无' && p.ai_protect!=='不确定'
+        ? '<div class="t3" style="color:var(--warn)">⚠ 受保护物种</div>' : '')+'</div>';
+    g += '<div class="spbox"><div class="t">美学评分（这张作为作品）</div>'+
+      '<div class="n">'+(p.ai_aesthetic!=null?Math.round(p.ai_aesthetic)+' / 100':'无结果')+'</div>'+
+      (p.ai_aesthetic!=null?'<div class="bar"><i style="width:'+Math.round(p.ai_aesthetic)+'%"></i></div>':'')+
+      '<div class="t3" style="margin-top:3px">'+
+      '<span class="pill">'+esc(p.ai_light||'—')+'</span>'+
+      '<span class="pill">'+esc(p.ai_comp||'—')+'</span>'+
+      '<span class="pill">'+esc(p.ai_eye_contact||'—')+'</span></div>'+
+      '<div class="t3">环境：'+esc(p.ai_env||'—')+
+      (p.ai_bg_clean!=null?' · 背景净度 '+fmtP(p.ai_bg_clean):'')+
+      ' · 羽色 '+esc(p.ai_plumage_cat||'—')+'</div></div>';
+    h += g;
+  }
+
   // birder 开源框架
-  if(p.species_bd){
-    h += spBox('birder 开源框架（'+(p.species_bd_src||'')+' · 实测对中国鸟种覆盖有限）',
+  if(p.species_bd){    h += spBox('birder 开源框架（'+(p.species_bd_src||'')+' · 实测对中国鸟种覆盖有限）',
                p.species_bd_zh || p.species_bd, p.species_bd_p,
                parseT3(p.species_bd_top3), '');
   }
@@ -1277,11 +1474,12 @@ $('btn_side').onclick = ()=>{ $('side').classList.toggle('hide'); if(S.cur<0) se
 /* 筛选即时生效 */
 ['f_status','f_verdict','f_model','f_species','f_has','f_agree','f_shutter','f_online','f_order',
  'f_action','f_eye','f_has_pose','f_has_arb','f_arb_vote',
- 'f_ai_age','f_ai_sex','f_ai_pose','f_ai_habitat','f_ai_quality']
+ 'f_ai_age','f_ai_sex','f_ai_pose','f_ai_habitat','f_ai_quality',
+ 'f_ai_resident','f_ai_protect','f_ai_rarity','f_ai_light','f_ai_comp','f_ai_env']
   .forEach(id=>$(id).addEventListener('change', ()=>{ if(id==='f_model') fillSpecies(); S.page=1; load(); }));
 ['f_date_from','f_date_to','f_score_min','f_score_max','f_conf_min','f_conf_max',
  'f_box_min','f_box_max','f_iso_min','f_iso_max','f_group','f_head_min','f_head_max',
- 'f_arb_conf_min','f_arb_stab_min']
+ 'f_arb_conf_min','f_arb_stab_min','f_aesthetic_min','f_bgclean_min']
   .forEach(id=>$(id).addEventListener('change', ()=>{ S.page=1; load(); }));
 $('f_q').addEventListener('keydown', e=>{ if(e.key==='Enter'){ S.page=1; load(); } });
 $('f_size').addEventListener('change', ()=>{ S.size = parseInt(val('f_size'),10)||60; S.page=1; load(); });
@@ -1328,6 +1526,18 @@ document.querySelectorAll('.chips button').forEach(b=>{
     if(d['has-extra']!==undefined){
       HAS_EXTRA = (d['has-extra']==='-1' ? '' : d['has-extra']);
     }
+    if(d['has-extra2']!==undefined){
+      HAS_EXTRA2 = (d['has-extra2']==='-1' ? '' : d['has-extra2']);
+    }
+    if(d.aes!==undefined){
+      $('f_aesthetic_min').value = (d.aes==='-1' ? '' : d.aes);
+    }
+    if(d.aesnorm!==undefined){
+      AESNORM = (d.aesnorm==='-1' ? '' : d.aesnorm);
+    }
+    if(d.bestframe!==undefined){
+      BEST_FRAME = (d.bestframe==='-1' ? '' : d.bestframe);
+    }
     S.page = 1; load();
   };
 });
@@ -1337,6 +1547,7 @@ function isoDay(dt){
 }
 
 $('btn_reset').onclick = ()=>{
+  HAS_EXTRA = ''; HAS_EXTRA2 = ''; AESNORM = ''; BEST_FRAME = '';
   FILTERS.forEach(id=>{
     const e = $(id); if(!e) return;
     if(e.tagName==='INPUT') e.value='';
@@ -1471,6 +1682,107 @@ document.addEventListener('click', e=>{
   if(btn && btn.dataset.know) openKnow(btn.dataset.know);
 });
 
+/* ---------------- 物种相册 ---------------- */
+let ALBUM = {items:[], model:''};
+
+async function openAlbum(){
+  $('album').classList.add('show');
+  const model = val('f_model') || 'arb';
+  const d = await (await fetch('/api/species?model='+encodeURIComponent(model))).json();
+  if(!d.ok){ $('albumGrid').innerHTML = '<div class="empty2">无数据</div>'; return; }
+  ALBUM.items = d.items || [];
+  ALBUM.model = d.model;
+  $('album_sub').textContent = d.n_species + ' 个物种 · ' + d.total + ' 张 · 按「'+
+    ({arb:'AI裁决',ens:'融合',bt:'BirdTrace',alt:'373',ai:'b32',l14:'l14',final:'旧结论'}[d.model]||d.model)+'」';
+  renderAlbum();
+}
+
+function renderAlbum(){
+  const q = (val('album_q')||'').toLowerCase();
+  const list = ALBUM.items.filter(x =>
+    !q || x.species.toLowerCase().includes(q) ||
+    (x.sp||'').toLowerCase().includes(q));
+  if(!list.length){ $('albumGrid').innerHTML = '<div class="empty2">无匹配物种</div>'; return; }
+  $('albumGrid').innerHTML = list.map(x=>{
+    const img = x.cover_id
+      ? '<img loading="lazy" src="/thumb/'+x.cover_id+'">'
+      : '<div style="aspect-ratio:4/3;background:var(--imgbg)"></div>';
+    return '<div class="spcard" data-sp="'+esc(x.species)+'">'+img+
+      '<div class="info"><div class="nm">'+esc(x.species)+'</div>'+
+      '<div class="st">'+x.n+' 张 · '+x.g+' 组'+
+        (x.aes?' · 美学'+Math.round(x.aes):'')+'</div>'+
+      '<div class="st">最高分 '+(x.best!=null?Math.round(x.best):'—')+
+        ' · 置信 '+(x.ap!=null?Math.round(x.ap*100)+'%':'—')+'</div></div></div>';
+  }).join('');
+}
+
+$('albumGrid').addEventListener('click', e=>{
+  const card = e.target.closest('.spcard');
+  if(!card || !card.dataset.sp) return;
+  const sp = card.dataset.sp;
+  $('album').classList.remove('show');
+  const sel = $('f_species');
+  const opt = [...sel.options].find(o=>o.value===sp);
+  if(opt){ sel.value = sp; S.page=1; load(); toast('已筛选：'+sp); }
+  else { toast('该物种不在当前模型下拉里，请切换模型'); }
+});
+$('btn_album').onclick = openAlbum;
+$('album_close').onclick = ()=>{ $('album').classList.remove('show'); };
+$('album_q').addEventListener('input', renderAlbum);
+$('album').addEventListener('click', e=>{ if(e.target.id==='album') $('album').classList.remove('show'); });
+
+/* ---------------- 统计报表 ---------------- */
+function rbox(title, arr, total){
+  if(!arr || !arr.length) return '';
+  const mx = Math.max(...arr.map(x=>x[1])) || 1;
+  const sum = total || arr.reduce((a,x)=>a+x[1],0);
+  return '<div class="rbox"><h3>'+esc(title)+'</h3>'+
+    arr.map(([k,n])=>
+      '<div class="rbar"><span class="n">'+esc(k==null?'(空)':k)+'</span>'+
+      '<span class="t"><i style="width:'+Math.round(n/mx*100)+'%"></i></span>'+
+      '<span class="v">'+n+'</span></div>').join('')+'</div>';
+}
+
+async function openReport(){
+  $('report').classList.add('show');
+  $('reportBody').innerHTML = '<div class="empty2">加载中…</div>';
+  const d = await (await fetch('/api/report')).json();
+  const s = d.summary || {};
+  $('report_sub').textContent = s.bird + ' 张有鸟 · ' + s.species + ' 物种 · ' + s.groups + ' 组';
+  let h = '<div class="rsum">';
+  const tiles = [
+    ['照片总数', s.total], ['在线', s.online], ['有鸟', s.bird],
+    ['连拍组', s.groups], ['物种数', s.species],
+    ['AI 裁决组', s.arb_groups], ['七维判断', s.n_extra],
+    ['生态美学', s.n_extra2], ['知识物种', s.n_knowledge],
+  ];
+  for(const [l,v] of tiles){
+    h += '<div class="k"><div class="v">'+(v==null?'—':v)+'</div><div class="l">'+esc(l)+'</div></div>';
+  }
+  h += '</div><div class="rgrid">';
+  h += rbox('物种 Top30', d.species, s.bird);
+  h += rbox('保护级别', d.protect);
+  h += rbox('居留型', d.resident);
+  h += rbox('少见度', d.rarity);
+  h += rbox('年龄', d.age);
+  h += rbox('性别', d.sex);
+  h += rbox('姿态', d.pose);
+  h += rbox('生境', d.habitat);
+  h += rbox('可辨识度', d.quality);
+  h += rbox('光线', d.light);
+  h += rbox('构图', d.comp);
+  h += rbox('环境', d.env);
+  h += rbox('羽色类别', d.plumage_cat);
+  h += rbox('动作（飞版）', d.action);
+  h += rbox('综合分分布', d.score_hist);
+  h += rbox('美学分分布', d.aesthetic_hist);
+  h += '</div>';
+  $('reportBody').innerHTML = h;
+}
+$('btn_report').onclick = openReport;
+$('report_close').onclick = ()=>{ $('report').classList.remove('show'); };
+$('report').addEventListener('click', e=>{ if(e.target.id==='report') $('report').classList.remove('show'); });
+
 /* ---------------- 启动 ---------------- */
 (async ()=>{
   let saved = 'dark';
@@ -1483,7 +1795,8 @@ document.addEventListener('click', e=>{
   S.meta = m;
   $('dbinfo').innerHTML = esc(m.db) + ' · 库内 ' + m.total_all + ' 张 · 有鸟 ' + m.total_bird +
     ' 张 · ' + m.n_dates + ' 个拍摄日<br>AI 裁决 ' + (m.n_arb_grp||0) + ' 组 / ' + (m.n_arb||0) +
-    ' 张 · 额外判断 ' + (m.n_extra||0) + ' 张 · BirdTrace ' + (m.n_bt||0) + ' 张';
+    ' 张 · 七维 ' + (m.n_extra||0) + ' · 生态美学 ' + (m.n_extra2||0) +
+    (m.aes_avg!=null ? ' (均分'+m.aes_avg+')' : '');
   fillSpecies();
   const t = new Date();
   $('f_date_from').value = isoDay(new Date(t.getTime() - 2*86400000));
@@ -1534,10 +1847,18 @@ def api_meta():
     n_extra = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(ai_extra_at,'')<>''").fetchone()[0]
     n_bd = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(species_bd,'')<>''").fetchone()[0]
     extra_stats = {}
-    for col in ("ai_age", "ai_sex", "ai_pose", "ai_habitat", "ai_quality"):
-        extra_stats[col] = {r[0]: r[1] for r in c.execute(
-            "SELECT %s, COUNT(*) FROM photos WHERE IFNULL(%s,'')<>'' GROUP BY %s"
-            % (col, col, col))}
+    for col in ("ai_age", "ai_sex", "ai_pose", "ai_habitat", "ai_quality",
+                "ai_resident", "ai_protect", "ai_rarity", "ai_light",
+                "ai_comp", "ai_env", "ai_plumage_cat"):
+        try:
+            extra_stats[col] = {r[0]: r[1] for r in c.execute(
+                "SELECT %s, COUNT(*) FROM photos WHERE IFNULL(%s,'')<>'' GROUP BY %s"
+                % (col, col, col))}
+        except sqlite3.Error:
+            extra_stats[col] = {}
+    n_extra2 = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(ai_extra2_at,'')<>''").fetchone()[0]
+    aes_avg = c.execute("SELECT ROUND(AVG(ai_aesthetic),1) FROM photos "
+                        "WHERE ai_aesthetic IS NOT NULL").fetchone()[0]
     c.close()
     return jsonify({"db": os.path.basename(DB), "dates": dates, "n_dates": len(dates),
                     "total_all": total_all, "total_bird": total_bird,
@@ -1545,7 +1866,8 @@ def api_meta():
                     "actions": actions, "n_pose": n_pose,
                     "n_bt": n_bt, "n_ens": n_ens,
                     "n_arb": n_arb, "n_arb_grp": n_arb_grp,
-                    "n_extra": n_extra, "n_bd": n_bd, "extra": extra_stats})
+                    "n_extra": n_extra, "n_bd": n_bd, "extra": extra_stats,
+                    "n_extra2": n_extra2, "aes_avg": aes_avg})
 
 
 def _build_where(a):
@@ -1697,6 +2019,52 @@ def _build_where(a):
     elif hq == "0":
         where.append("IFNULL(p.ai_extra_at,'')=''")
 
+    # ---- AI 第三批：生态属性 + 摄影美学（v9）----
+    for key, col in (("ai_resident", "p.ai_resident"), ("ai_protect", "p.ai_protect"),
+                     ("ai_rarity", "p.ai_rarity"), ("ai_comp", "p.ai_comp"),
+                     ("ai_light", "p.ai_light"), ("ai_env", "p.ai_env"),
+                     ("ai_plumage_cat", "p.ai_plumage_cat"),
+                     ("ai_eye_contact", "p.ai_eye_contact")):
+        v = (a.get(key) or "").strip()
+        if v:
+            where.append("%s = ?" % col)
+            args.append(v)
+
+    def fa(key):
+        v = (a.get(key) or "").strip()
+        try:
+            return float(v) if v != "" else None
+        except ValueError:
+            return None
+
+    ae1, ae2 = fa("aesthetic_min"), fa("aesthetic_max")
+    if ae1 is not None:
+        where.append("p.ai_aesthetic >= ?")
+        args.append(ae1)
+    if ae2 is not None:
+        where.append("p.ai_aesthetic <= ?")
+        args.append(ae2)
+
+    # 归一化美学分（AI 原始分偏保守，归一化后才能挑封面）
+    an1 = fa("aesnorm_min")
+    if an1 is not None:
+        where.append("p.ai_aes_norm >= ?")
+        args.append(an1)
+
+    if (a.get("best_frame") or "").strip() == "1":
+        where.append("IFNULL(p.ai_aes_in_group,0)>=100")
+
+    bc1 = fa("bgclean_min")
+    if bc1 is not None:
+        where.append("p.ai_bg_clean >= ?")
+        args.append(bc1)
+
+    h2 = (a.get("has_extra2") or "").strip()
+    if h2 == "1":
+        where.append("IFNULL(p.ai_extra2_at,'')<>''")
+    elif h2 == "0":
+        where.append("IFNULL(p.ai_extra2_at,'')=''")
+
     # birder 覆盖
     hb = (a.get("has_bd") or "").strip()
     if hb == "1":
@@ -1748,6 +2116,9 @@ ORDER_MAP = {
     "arbconf": "p.species_ai2_p DESC NULLS LAST, p.id",
     "arbstab": "p.species_ai2_stab DESC NULLS LAST, p.id",
     "bdconf": "p.species_bd_p DESC NULLS LAST, p.id",
+    "aes": "p.ai_aesthetic DESC NULLS LAST, p.id",
+    "aesnorm": "p.ai_aes_norm DESC NULLS LAST, p.id",
+    "bgclean": "p.ai_bg_clean DESC NULLS LAST, p.id",
     "head": "p.q_head DESC NULLS LAST, p.id",
     "iso": "p.iso DESC NULLS LAST, p.id",
     "name": "p.name ASC",
@@ -1787,6 +2158,9 @@ def api_list():
                p.eye_l_vis,p.eye_r_vis,p.beak_vis,p.pose_at,
                p.ai_age,p.ai_sex,p.ai_pose,p.ai_habitat,p.ai_quality,
                p.ai_extra_at,p.species_bd,p.species_bd_p,p.species_bd_zh,p.species_bd_src,
+               p.ai_resident,p.ai_protect,p.ai_rarity,p.ai_aesthetic,p.ai_comp,
+               p.ai_light,p.ai_eye_contact,p.ai_env,p.ai_bg_clean,p.ai_plumage_cat,
+               p.ai_extra2_at,p.ai_aes_norm,p.ai_aes_in_group,
                l.verdict,l.species
         FROM photos p LEFT JOIN labels l ON l.photo_id=p.id
         %s ORDER BY %s LIMIT ? OFFSET ?""" % (w, order),
@@ -1827,6 +2201,13 @@ def api_list():
             "ai_extra_at": d["ai_extra_at"],
             "species_bd": d["species_bd"], "species_bd_p": d["species_bd_p"],
             "species_bd_zh": d["species_bd_zh"], "species_bd_src": d["species_bd_src"],
+            "ai_resident": d["ai_resident"], "ai_protect": d["ai_protect"],
+            "ai_rarity": d["ai_rarity"], "ai_aesthetic": d["ai_aesthetic"],
+            "ai_comp": d["ai_comp"], "ai_light": d["ai_light"],
+            "ai_eye_contact": d["ai_eye_contact"], "ai_env": d["ai_env"],
+            "ai_bg_clean": d["ai_bg_clean"], "ai_plumage_cat": d["ai_plumage_cat"],
+            "ai_extra2_at": d["ai_extra2_at"],
+            "ai_aes_norm": d["ai_aes_norm"], "ai_aes_in_group": d["ai_aes_in_group"],
             "verdict": d["verdict"], "label_species": d["species"],
             "sp_show": sp_show, "sp_p_show": sp_p_show,
         })
@@ -2034,6 +2415,104 @@ def api_knowledge():
     n_case = c.execute("SELECT COUNT(*) FROM bird_knowledge_case").fetchone()[0]
     c.close()
     return jsonify({"ok": True, "items": items, "n_species": len(items), "n_cases": n_case})
+
+
+@app.route("/api/species")
+def api_species():
+    """物种相册：每个物种的代表照 + 统计"""
+    c = con()
+    mk = (request.args.get("model") or DEFAULT_MODEL).strip()
+    if mk not in MODEL_COLS:
+        mk = DEFAULT_MODEL
+    col, pcol, _ = MODEL_COLS[mk]
+    # 每个物种取综合分最高的一张当封面
+    rows = [dict(r) for r in c.execute("""
+        SELECT %s sp, COUNT(*) n, COUNT(DISTINCT p.group_id) g,
+               ROUND(AVG(p.species_ai2_p),3) ap,
+               ROUND(AVG(p.ai_aesthetic),1) aes,
+               MAX(p.score) best,
+               MIN(p.shot_at) t0, MAX(p.shot_at) t1
+        FROM photos p WHERE p.online=1 AND p.status='bird' AND IFNULL(%s,'')<>''
+        GROUP BY sp ORDER BY n DESC""" % (col, col))]
+    for d in rows:
+        cov = c.execute("""SELECT id FROM photos p
+                           WHERE p.online=1 AND p.status='bird' AND p.%s=?
+                           ORDER BY p.score DESC NULLS LAST, p.id LIMIT 1""" % col,
+                        (d["sp"],)).fetchone()
+        d["cover_id"] = cov["id"] if cov else None
+        d["species"] = d["sp"]
+    c.close()
+    return jsonify({"ok": True, "model": mk, "items": rows,
+                    "n_species": len(rows), "total": sum(x["n"] for x in rows)})
+
+
+@app.route("/api/report")
+def api_report():
+    """统计报表：按维度聚合，给数据看板用"""
+    c = con()
+    out = {}
+
+    def dist(col, where="online=1 AND status='bird'", limit=20):
+        return [[r[0], r[1]] for r in c.execute(
+            "SELECT %s v, COUNT(*) n FROM photos WHERE %s AND IFNULL(%s,'')<>'' "
+            "GROUP BY v ORDER BY n DESC LIMIT %d" % (col, where, col, limit))]
+
+    out["age"] = dist("ai_age")
+    out["sex"] = dist("ai_sex")
+    out["pose"] = dist("ai_pose")
+    out["habitat"] = dist("ai_habitat")
+    out["quality"] = dist("ai_quality")
+    out["resident"] = dist("ai_resident")
+    out["protect"] = dist("ai_protect")
+    out["rarity"] = dist("ai_rarity")
+    out["comp"] = dist("ai_comp")
+    out["light"] = dist("ai_light")
+    out["env"] = dist("ai_env")
+    out["plumage_cat"] = dist("ai_plumage_cat")
+    out["action"] = dist("action")
+    out["species"] = dist("species_ai2", limit=30)
+
+    # 按天统计
+    out["by_date"] = [[r[0], r[1], r[2]] for r in c.execute("""
+        SELECT substr(shot_at,1,10) d, COUNT(*) n, SUM(status='bird') b
+        FROM photos WHERE online=1 AND shot_at IS NOT NULL
+        GROUP BY d ORDER BY d DESC""")]
+
+    # 分数分布
+    out["score_hist"] = [[r[0], r[1]] for r in c.execute("""
+        SELECT CAST(score/10 AS INT)*10 b, COUNT(*) n FROM photos
+        WHERE online=1 AND status='bird' AND score IS NOT NULL
+        GROUP BY b ORDER BY b""")]
+
+    # 美学分布
+    out["aesthetic_hist"] = [[r[0], r[1]] for r in c.execute("""
+        SELECT CAST(ai_aesthetic/10 AS INT)*10 b, COUNT(*) n FROM photos
+        WHERE online=1 AND status='bird' AND ai_aesthetic IS NOT NULL
+        GROUP BY b ORDER BY b""")]
+
+    # 保护级别统计
+    prot = {r[0]: r[1] for r in c.execute("""
+        SELECT ai_protect, COUNT(DISTINCT species_ai2) FROM photos
+        WHERE online=1 AND status='bird' AND IFNULL(ai_protect,'')<>''
+        GROUP BY ai_protect""")}
+    out["protect_species"] = prot
+
+    # 汇总
+    out["summary"] = {
+        "total": c.execute("SELECT COUNT(*) FROM photos").fetchone()[0],
+        "online": c.execute("SELECT COUNT(*) FROM photos WHERE online=1").fetchone()[0],
+        "bird": c.execute("SELECT COUNT(*) FROM photos WHERE online=1 AND status='bird'").fetchone()[0],
+        "groups": c.execute("SELECT COUNT(*) FROM groups").fetchone()[0],
+        "species": c.execute("SELECT COUNT(DISTINCT species_ai2) FROM photos "
+                            "WHERE online=1 AND status='bird' AND IFNULL(species_ai2,'')<>'' "
+                            "AND species_ai2<>'无法判断'").fetchone()[0],
+        "arb_groups": c.execute("SELECT COUNT(*) FROM bird_arbitration WHERE ok=1").fetchone()[0],
+        "n_extra": c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(ai_extra_at,'')<>''").fetchone()[0],
+        "n_extra2": c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(ai_extra2_at,'')<>''").fetchone()[0],
+        "n_knowledge": c.execute("SELECT COUNT(*) FROM bird_knowledge").fetchone()[0],
+    }
+    c.close()
+    return jsonify(out)
 
 
 @app.route("/api/stats")

@@ -238,93 +238,189 @@ select count(*) from photos where online=1 and shutter is null;
 
 ---
 
-## 物种识别与质量分析（v2.0.0）
+# 鸟片库 · 拍鸟照片整理流水线
 
-### 现在用了哪些识别方法
+> v2.1.0 · 6913 张照片 / 380 连拍组 / AI 累计判断 18 个维度
 
-| 维度 | 方法 | 覆盖 | 实测准确率 |
-|---|---|---|---|
-| **物种（主）** | **AI 连拍组裁决**：同组多图一起送视觉大模型 + 3 次采样投票 | 全量 | **盲测 6/6** |
-| 物种 | BirdTrace FastViT-MA36，10480 类，加 eBird 中国 1412 种先验 | 全量 | 76.3% |
-| 物种 | BirdTrace×2 + firefly373×1 概率加权融合 | 全量 | 78.8% |
-| 物种（参考） | CLIP-b32 / CLIP-l14（60 个手写候选种） | 全量 | 48.1% |
-| 物种（参考） | firefly373（373 类中国鸟） | 全量 | 62.8% |
-| 物种（参考） | birder 开源框架（欧洲/以色列模型） | 全量 | **对中国鸟种 0%** |
-| **鸟眼** | CUB-200 ResNet50 关键点：左眼/右眼/喙 + 可见度 | 全量 | — |
-| **对焦（头部）** | 眼周圆域 Tenengrad，对数归一化 0-1000，含 ROI 尺寸补偿 | 全量 | — |
-| 对焦（整框） | `q_focus`（Sobel 99.9 分位 / 标准差）、`q_lap` | 全量 | — |
-| **动作** | EfficientNet-B3 飞版二分类 → 飞行 / 停歇 | 全量 | — |
-| 检测 | YOLO11n @1280，conf 0.30 | 全量 | — |
-
-### AI 额外判断（v2.0.0 新增，7 个维度）
-
-| 字段 | 取值 | 说明 |
-|---|---|---|
-| `ai_age` | 成鸟 / 亚成鸟 / 幼鸟 / 雏鸟 | 亚成鸟常被误认成别的种，标出来便于复核 |
-| `ai_sex` | 雄 / 雌 / 不确定 | **只对雌雄异色种判**，同色种强制不确定 |
-| `ai_pose` | 侧面 / 正面 / 背面 / 飞行 / 觅食 / 理羽 / 鸣叫 / 静立 | 选片按姿态挑 |
-| `ai_habitat` | 芦苇丛 / 水面 / 树枝 / 草地 / 泥滩 / 荷叶 / 空中 | 生境归档 |
-| `ai_plumage` | 一句话羽色描述 | 供人工核对 |
-| `ai_behavior` | 一句话行为 | 如「仰头张嘴鸣唱」 |
-| `ai_quality` | 优 / 良 / 中 / 差 | **这张够不够用来认鸟**，可直接当废片过滤 |
-
-**关键：年龄/性别用同组多图判断**（默认 3 张），因为不同角度能看到不同特征；
-姿态/生境/行为/可辨识度是逐帧属性，只用本帧。
-
-### 准确率是怎么提上来的
-
-| 手段 | 效果 |
-|---|---|
-| **多图连拍裁决**（同组 5 张一起送 AI） | 盲测 AI 6/6 vs BirdTrace 2/6 |
-| **多次采样投票**（每组 3 次，按学名聚合） | 消除单次调用方差（G52 曾三次两答案） |
-| **地理先验**（只在中国 1412 种里取最大） | 55.8% → 75.6%，**+20 个百分点** |
-| **裁切取景**（真实背景填满方形，外扩 40%） | 黑边填充 53.2% → 真实背景 57.7% |
-| **按学名融合**（不用中文名投票） | 78.2% → 78.8%，白鹭不再被拆到池鹭 |
-
-### 开源项目调研结论
-
-| 项目 | 结论 |
-|---|---|
-| [birder](https://github.com/birder-project/birder) | 已接入（`species_birder.py`），但欧洲/以色列权重**对中国鸟种实测 0%**，仅作参考 |
-| [Firefly-ZJ/Bird-Classification](https://github.com/Firefly-ZJ/Bird-Classification) | **已在用**，即 firefly373（373 类中国鸟） |
-| [Tony-Liu217/Bird-Photo-AI-Sorter](https://github.com/Tony-Liu217/Bird-Photo-AI-Sorter) | 纯 ONNX 选片器，锐度算法思路可参考 |
-| [Tomas-Fitas-Santos/Bird_HKE](https://github.com/Tomas-Fitas-Santos/Bird_HKE) | 鸟头 4 关键点，与已有 CUB-200 重叠 |
-| [LeoFrizzy28/selecta-photo](https://github.com/LeoFrizzy28/selecta-photo) | 本地选片，无鸟种模型 |
-| [ncoevoet/facet](https://github.com/ncoevoet/facet) | 9 维打分选片，思路可参考 |
-
-> birder 权重托管在 HuggingFace（被墙），需用 `HF_ENDPOINT=https://hf-mirror.com` 拉取。
-> 已下载到 `_external/birder/`：`convnext_v2_tiny_eu-common.pt`(707类) / `davit_tiny_il-all.pt`(550类)。
-
-### 命令
+## 快速开始
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
 cd "C:/Users/admin/Desktop/望远镜2026.10.10/鸟片库"
 
-# 1) AI 连拍组裁决（物种，约 4 秒/组）
-PYTHONIOENCODING=utf-8 "$PY" ai_arbitrate.py --jobs 8 --samples 3
-PYTHONIOENCODING=utf-8 "$PY" ai_arbitrate.py --scope disagree    # 只跑分歧组
+# 看版本与状态
+PYTHONIOENCODING=utf-8 "$PY" release.py status
 
-# 2) AI 额外判断（年龄/性别/姿态/生境/羽色/行为/可辨识度）
-PYTHONIOENCODING=utf-8 "$PY" ai_extra.py --jobs 8 --group-images 3
-PYTHONIOENCODING=utf-8 "$PY" ai_extra.py --group-images 1        # 单张模式（快但年龄性别差）
+# 体检：依赖/模型/数据库是否齐全
+PYTHONIOENCODING=utf-8 "$PY" release.py doctor
 
-# 3) 知识库沉淀
-PYTHONIOENCODING=utf-8 "$PY" knowledge_build.py --export-csv
+# 一键流水线：看断在哪
+PYTHONIOENCODING=utf-8 "$PY" pipeline.py status
 
-# 4) 传统模型（可选，用于交叉验证）
-PYTHONIOENCODING=utf-8 "$PY" species_bt.py
-PYTHONIOENCODING=utf-8 "$PY" species_373.py
-PYTHONIOENCODING=utf-8 "$PY" species_birder.py
-PYTHONIOENCODING=utf-8 "$PY" birdpose.py
-PYTHONIOENCODING=utf-8 "$PY" ensemble_species.py
+# 一键流水线：跑（自动跳过已完成的）
+PYTHONIOENCODING=utf-8 "$PY" pipeline.py run
+
+# 打开查看器
+PYTHONIOENCODING=utf-8 "$PY" viewer.py --port 8765
+# 浏览器 http://127.0.0.1:8765
 ```
-
-**新批次完整流程**：`scan → process → group → score → species_bt → species_373 → ensemble_species → birdpose → ai_arbitrate → ai_extra → knowledge_build`
 
 ---
 
-## 标注台 / 查看器（v2.4）
+## 版本管理
+
+本项目用 **git + `_version.py` 单一真相源 + `release.py` 校验** 三重保障。
+
+### 版本号规则
+
+| 位 | 什么时候加 | 例子 |
+|---|---|---|
+| **主版本** | 项目形态变了或数据模型不兼容 | v1.0（一次性脚本→数据库）、v2.0（传统 CV→AI 判断为主） |
+| **次版本** | 新增一条完整能力链 | v1.7（BirdTrace+地理先验）、v2.1（版本管理+流水线） |
+| **修订号** | 小修、bug 修复、文档 | v1.7.0 → v1.7.1（融合按学名合并） |
+
+**数据库 schema 独立编号**（`PRAGMA user_version`），与项目版本解耦。
+
+### 发版流程（`release.py` 已固化）
+
+```bash
+python release.py bump minor --note "新能力"   # 升版本号 + 同步 CHANGELOG 头部
+# 手工在 CHANGELOG.md 版本总表加一行 + 写详细记录
+python release.py check                        # 校验 7 类一致性问题
+git add -A && git commit -m "feat: ..."
+python release.py tag                          # 自动用 _version.py 的版本打 tag
+```
+
+### `release.py check` 校验什么
+
+1. 版本号格式（主.次.修订）
+2. 组件版本格式 + 登记的脚本是否真实存在
+3. **数据库 schema 与代码期望是否一致**
+4. **CHANGELOG 头部声明与 `_version.py` 是否一致**
+5. CHANGELOG 版本总表是否有当前版本行
+6. README 版本标注是否同步
+7. git 未提交改动数、当前版本是否已打 tag
+
+### git 里有什么、没什么
+
+| 纳入（56 文件） | 排除（2.8 GB） |
+|---|---|
+| 45 个 `.py` 脚本 | 照片素材 `_thumbs/` `_kf_out/` `精华_*/` |
+| 文档 README / CHANGELOG / 交接记录 | 数据库 `*.db`（单独备份） |
+| 配置 `_version.py` / `.gitignore` | 模型权重 `_external/`（另下） |
+| 验证脚本 `verify_*.py` | 导出 `*.csv *.xlsx *.json *.log` |
+
+> 数据库与素材单独备份：`Copy-Item 鸟片库.db 鸟片库.db.bak_<时间戳>`
+> 模型权重按 `release.py doctor` 提示的路径单独准备。
+
+---
+
+## 一键流水线
+
+11 步链路，每步幂等可续跑：
+
+```
+L0  scan         登记文件（1.9 秒）
+L1  process      YOLO 检测 + 质量（最慢，6 进程）
+L2  group/score  连拍分组 + 综合评分
+L3  species_bt   BirdTrace 10480 类 + eBird 中国先验
+L3  species_373  firefly373 373 类中国鸟
+L3  ensemble     多模型融合（按学名）
+L4  birdpose     鸟眼关键点 + 头部锐度 + 飞版动作
+L5  ai_arbitrate AI 连拍组裁决（物种，多图投票）
+L6  ai_extra     AI 七维（年龄/性别/姿态/生境/羽色/行为/可辨识度）
+L6  ai_extra2    AI 十一维（居留型/保护级别/美学/光线/构图/环境…）
+L7  knowledge    知识库沉淀
+```
+
+```bash
+python pipeline.py status             # 每步剩余数，一眼看出断在哪
+python pipeline.py run                # 完整链路
+python pipeline.py run --from score   # 从某步开始
+python pipeline.py run --only ai      # 只跑 AI 三步
+python pipeline.py run --dry-run      # 只打印将执行的命令
+python pipeline.py run --limit 20     # 每步只处理 20 张（试跑）
+```
+
+失败时自动停下并提示从哪步续跑。
+
+---
+
+## 物种识别与质量分析（v2.1.0）
+
+### AI 判断的 18 个维度
+
+**第一批 · 物种（`ai_arbitrate.py`，组级多图投票）**
+
+| 字段 | 说明 |
+|---|---|
+| `species_ai2` / `_p` / `_sci` | 物种中文名 / 置信度 / 学名 |
+| `species_ai2_reason` | **判断依据**（一句话） |
+| `species_ai2_feat` | **关键特征**（3-5 条） |
+| `species_ai2_alt` | **易混种**及各自置信度 |
+| `species_ai2_vote` | 确认 / 纠正 / 新增 / 存疑 |
+| `species_ai2_stab` | 自洽率（3 次采样中投给最终结论的比例） |
+
+**第二批 · 个体与画面（`ai_extra.py`，同组 3 图）**
+
+| 字段 | 取值 |
+|---|---|
+| `ai_age` | 成鸟 / 亚成鸟 / 幼鸟 / 雏鸟 |
+| `ai_sex` | 雄 / 雌 / 不确定（**只对雌雄异色种判**） |
+| `ai_pose` | 侧面 / 正面 / 背面 / 飞行 / 觅食 / 理羽 / 鸣叫 / 静立 |
+| `ai_habitat` | 芦苇丛 / 水面 / 树枝 / 草地 / 泥滩 / 荷叶 / 空中 |
+| `ai_plumage` | 羽色描述（如「尾下覆羽鲜红」） |
+| `ai_behavior` | 行为（如「仰头张嘴鸣唱」） |
+| `ai_quality` | 优 / 良 / 中 / 差（**这张够不够认鸟**） |
+
+**第三批 · 生态与美学（`ai_extra2.py`，同组 3 图）**
+
+| 字段 | 取值 | 用途 |
+|---|---|---|
+| `ai_resident` | 留鸟 / 夏候鸟 / 冬候鸟 / 旅鸟 / 迷鸟 | 按季节归档 |
+| `ai_protect` | 国家一级 / 二级 / 三有名录 / 无 | 合规与科普价值 |
+| `ai_rarity` | 常见 / 一般 / 少见 / 罕见 | 记录价值 |
+| `ai_aesthetic` | 0-100 | **直接排序挑封面** |
+| `ai_light` | 顺光 / 侧光 / 逆光 / 顶光 / 阴天 / 弱光 | 拍鸟最看重光线 |
+| `ai_comp` | 居中 / 黄金分割 / 留白充分 / 太满 / 被裁切 | 构图 |
+| `ai_eye_contact` | 看镜头 / 侧视 / 俯视 / 背对 | 有眼神光优先 |
+| `ai_env` | 纯背景 / 杂乱 / 有水 / 有植被 / 有建筑 / 人工设施 | 环境 |
+| `ai_bg_clean` | 0-1 | 主体突出程度 |
+| `ai_plumage_cat` | 白 / 黑 / 灰褐 / 棕褐 / 橄榄绿 / 黄 / 红 / 蓝 / 杂色 | 按羽色筛 |
+
+### 传统 CV 模型（交叉验证用）
+
+| 维度 | 方法 | 实测准确率 |
+|---|---|---|
+| 物种 | BirdTrace FastViT-MA36 10480 类 + 中国 1412 种先验 | 76.3% |
+| 物种 | BirdTrace×2 + firefly373×1 按学名融合 | 78.8% |
+| 物种 | CLIP-b32 / l14（60 个手写候选种） | 48.1% |
+| 物种 | birder 开源框架（欧洲/以色列权重） | **对中国鸟种 0%** |
+| 鸟眼 | CUB-200 ResNet50 关键点（左眼/右眼/喙 + 可见度） | — |
+| 对焦 | 头部锐度：眼周 Tenengrad 0-1000，含尺寸补偿 | — |
+| 动作 | EfficientNet-B3 飞版二分类 | — |
+| 检测 | YOLO11n @1280 conf0.30 | — |
+
+**AI vs 传统模型盲测对比**（我亲自看图判定，图上不显示任何模型结论）：
+
+```
+AI 连拍组裁决   6/6
+BirdTrace       2/6
+```
+
+### 准确率提升的五个手段
+
+| 手段 | 效果 |
+|---|---|
+| **多图连拍裁决**（同组 5 张一起送 AI） | 盲测 AI 6/6 vs BirdTrace 2/6 |
+| **多次采样投票**（每组 3 次，按学名聚合） | 消除单次方差（G52 曾三次两答案） |
+| **地理先验**（只在中国 1412 种取最大） | 55.8% → 75.6%，+20 个百分点 |
+| **裁切取景**（真实背景填满，外扩 40%） | 黑边 53.2% → 真实背景 57.7% |
+| **按学名融合**（不用中文名投票） | 78.2% → 78.8%，白鹭不再被拆到池鹭 |
+
+---
+
+## 标注台 / 查看器（v2.5）
 
 ```bash
 PYTHONIOENCODING=utf-8 "$PY" viewer.py --port 8765

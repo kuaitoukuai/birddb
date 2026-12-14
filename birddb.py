@@ -269,6 +269,18 @@ MIGRATE_COLS = {
     "ai_extra_run": "INTEGER",
     "ai_age_sex_reason": "TEXT",  # 年龄/性别判断依据（引用第几张的什么特征）
     "ai_extra_imgs": "INTEGER",   # 本次判断送了几张图
+    # v9 · AI 第三批维度：居留型/保护级别/构图环境/美学/羽色类别
+    "ai_resident": "TEXT",        # 留鸟|夏候鸟|冬候鸟|旅鸟|迷鸟|不确定
+    "ai_protect": "TEXT",         # 国家一级|国家二级|三有名录|无|不确定
+    "ai_rarity": "TEXT",          # 常见|一般|少见|罕见|不确定
+    "ai_env": "TEXT",             # 环境元素：纯背景|杂乱背景|有水|有植被|有建筑|人工设施
+    "ai_bg_clean": "REAL",        # 背景干净度 0-1（主体突出程度）
+    "ai_aesthetic": "REAL",       # 美学评分 0-100
+    "ai_comp": "TEXT",            # 构图：居中|黄金分割|留白充分|太满|被裁切
+    "ai_eye_contact": "TEXT",     # 视线：看镜头|侧视|俯视|背对
+    "ai_light": "TEXT",           # 光线：顺光|侧光|逆光|顶光|阴天|弱光
+    "ai_plumage_cat": "TEXT",     # 羽色类别：白|黑|灰褐|棕褐|橄榄绿|黄|红|蓝|杂色
+    "ai_extra2_at": "TEXT",
 }
 def connect(db):
     con = sqlite3.connect(db, timeout=60)
