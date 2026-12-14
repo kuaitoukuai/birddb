@@ -65,9 +65,9 @@ check("dry-run 打印命令", "birddb.py" in out or "process" in out)
 print("\n=== C. git 版本管理 ===")
 rc, out = sh(["-c", "import subprocess;print(subprocess.run(['git','tag','-l'],cwd=r'%s',capture_output=True,text=True).stdout)" % D])
 check("已有 tag", "v2.0.0" in out, out.strip()[:40])
-rc, out = sh(["-c", "import subprocess;r=subprocess.run(['git','log','--oneline'],cwd=r'%s',capture_output=True,text=True);print(r.stdout)" % D])
-check("有提交历史", "baseline" in out or "chore" in out or "feat" in out,
-      out.split("\n")[0][:50] if out else "")
+rc, out = sh(["release.py", "log"])
+check("有提交历史", "tag:" in out or "v2.0.0" in out or "v2.1.0" in out,
+      out.split("\n")[2].strip()[:56] if len(out.split("\n")) > 2 else out[:56])
 
 print("\n=== D. AI 生态美学维度 ===")
 m = j("/api/meta")
