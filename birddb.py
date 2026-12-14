@@ -1,0 +1,1501 @@
+# -*- coding: utf-8 -*-
+"""
+birddb.py —— 鸟片数据库（单文件 SQLite）
+
+一次建库，之后所有照片只处理一次；再导入新卡只跑增量。
+
+用法：
+    python birddb.py init
+    python birddb.py import  I:/DCIM/102EOS5D  --jobs 8
+    python birddb.py import  D:/照片/2026-12-15  --jobs 8 --recursive
+    python birddb.py stats
+    python birddb.py export  --ratio 0.10 --out ./精华_20261215
+    python birddb.py sql     "select name,score from v_bird order by score desc limit 20"
+    python birddb.py label   labels.csv
+
+阶段（每步幂等，可单独重跑）：
+    scan     扫描文件入库（秒级，只写 path/size/mtime）
+    process  抽预览 → YOLO 检测 → 质量指标（耗 CPU，可中断续跑）
+    group    按拍摄时间重新连拍分组
+    score    重算综合评分
+"""
+import os
+import sys
+import json
+import time
+import math
+import sqlite3
+import argparse
+import hashlib
+import shutil
+from datetime import datetime
+
+sys.stdout.reconfigure(encoding='utf-8')
+
+from _version import VERSION as __version__, SCHEMA_VERSION, SCHEMA_HISTORY
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DB = os.path.join(HERE, "鸟片库.db")
+MODEL = r"C:\Users\admin\.cache\modelscope\models\AI-ModelScope--YOLO11\snapshots\master\yolo11n.pt"
+MODEL_X = r"C:\Users\admin\.cache\modelscope\models\AI-ModelScope--YOLO11\snapshots\master\yolo11x.pt"
+
+RAW_EXT = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2", ".pef", ".srw", ".3fr", ".erf"}
+IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
+ALL_EXT = RAW_EXT | IMG_EXT
+
+# ============================== 表结构 ==============================
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+
+CREATE TABLE IF NOT EXISTS imports (
+    id          INTEGER PRIMARY KEY,
+    src         TEXT,
+    started     TEXT,
+    finished    TEXT,
+    n_seen      INTEGER DEFAULT 0,
+    n_new       INTEGER DEFAULT 0,
+    n_bird      INTEGER DEFAULT 0,
+    n_fail      INTEGER DEFAULT 0,
+    note        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+    id      INTEGER PRIMARY KEY,
+    dir     TEXT,
+    t0      TEXT,
+    t1      TEXT,
+    n       INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS photos (
+    id          INTEGER PRIMARY KEY,
+    path        TEXT UNIQUE NOT NULL,
+    dir         TEXT,
+    name        TEXT,
+    ext         TEXT,
+    size        INTEGER,
+    mtime       REAL,
+    -- EXIF
+    shot_at     TEXT,
+    iso         REAL,
+    fnum        REAL,                     -- 光圈 F 值
+    focal       REAL,                     -- 焦距 mm
+    shutter     TEXT,                     -- 快门原样 '1/2000'
+    shutter_s   REAL,                     -- 快门秒数（可排序/可平均）
+    lens        TEXT,                     -- 镜头型号
+    camera      TEXT,                     -- 机身型号
+    ev          REAL,                     -- 曝光补偿
+    meter       TEXT,                     -- 测光模式
+    wb          TEXT,                     -- 白平衡
+    prog        TEXT,                     -- 曝光模式 Manual/Aperture priority…
+    body_sn     TEXT,                     -- 机身序列号（区分多机身）
+    -- 外部工具汇总（各工具完整原始输出在 tool_measurements 表）
+    q_eye       REAL,                     -- 鸟眼局部锐度（synthet/SuperPicky/PlumeLens）
+    q_eye_src   TEXT,                     -- 来源工具名
+    species_alt TEXT,                     -- 第二意见物种（Firefly-ZJ 等）
+    species_alt_p REAL,
+    species_alt_src TEXT,
+    -- 尺寸
+    W           INTEGER,
+    H           INTEGER,
+    -- 检测
+    status      TEXT DEFAULT 'pending',   -- pending | bird | nobird | failed
+    n_bird      INTEGER DEFAULT 0,
+    conf        REAL,
+    box         TEXT,                     -- JSON [x1,y1,x2,y2] 最优框
+    box_long    REAL,
+    box_frac    REAL,
+    -- 质量
+    q_focus     REAL,
+    q_lap       REAL,
+    roi_std     REAL,
+    center_ratio REAL,
+    over        REAL,
+    under       REAL,
+    -- 结果
+    group_id    INTEGER,
+    score       REAL,
+    err         TEXT,
+    online      INTEGER DEFAULT 1,   -- 1 源文件在 / 0 已失效（换卡、删除、搬移）
+    last_seen   TEXT,
+    import_id   INTEGER,
+    created_at  TEXT,
+    processed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS detections (
+    id       INTEGER PRIMARY KEY,
+    photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    conf     REAL,
+    x1 REAL, y1 REAL, x2 REAL, y2 REAL,
+    box_long REAL,
+    box_frac REAL,
+    ok       INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS labels (
+    photo_id  INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    species   TEXT,
+    verdict   TEXT,          -- pick | reject | unsure
+    reason    TEXT,
+    note      TEXT,
+    by        TEXT,
+    at        TEXT
+);
+
+-- 外部工具：一次运行 = 一行；每工具每照片 = tool_measurements 一行
+CREATE TABLE IF NOT EXISTS tool_runs (
+    id        INTEGER PRIMARY KEY,
+    tool      TEXT NOT NULL,          -- plumelens | superpicky | synthet_eye | kestrel | firefly373
+    version   TEXT,
+    started   TEXT,
+    finished  TEXT,
+    n_images  INTEGER DEFAULT 0,
+    n_ok      INTEGER DEFAULT 0,
+    params    TEXT,                   -- JSON：阈值/模型/候选表等
+    note      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tool_measurements (
+    id INTEGER PRIMARY KEY,
+    photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    run_id INTEGER NOT NULL REFERENCES tool_runs(id) ON DELETE CASCADE,
+    tool TEXT NOT NULL,
+    quality REAL, quality_label TEXT,
+    q_eye REAL, q_eye_grade INTEGER,
+    eye_metrics TEXT, keypoints TEXT,
+    species TEXT, species_p REAL, species_top3 TEXT,
+    aesthetics REAL, flight INTEGER, af_point TEXT,
+    over REAL, under REAL, raw TEXT, created_at TEXT,
+    UNIQUE(photo_id, run_id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_tm_photo ON tool_measurements(photo_id);
+CREATE INDEX IF NOT EXISTS ix_tm_run   ON tool_measurements(run_id);
+CREATE INDEX IF NOT EXISTS ix_tm_tool  ON tool_measurements(tool);
+
+CREATE INDEX IF NOT EXISTS ix_photos_path     ON photos(path);
+CREATE INDEX IF NOT EXISTS ix_photos_status   ON photos(status);
+CREATE INDEX IF NOT EXISTS ix_photos_shotat   ON photos(shot_at);
+CREATE INDEX IF NOT EXISTS ix_photos_group    ON photos(group_id);
+CREATE INDEX IF NOT EXISTS ix_photos_score    ON photos(score);
+CREATE INDEX IF NOT EXISTS ix_det_photo       ON detections(photo_id);
+
+DROP VIEW IF EXISTS v_bird;
+CREATE VIEW v_bird AS
+SELECT p.*, l.species, l.verdict, l.reason, l.note
+FROM photos p LEFT JOIN labels l ON l.photo_id = p.id
+WHERE p.status = 'bird';
+
+DROP VIEW IF EXISTS v_pick;
+CREATE VIEW v_pick AS
+SELECT * FROM v_bird WHERE verdict = 'pick' OR verdict IS NULL
+ORDER BY score DESC;
+"""
+
+
+# 老库自动补列：{列名: 类型}。以后加字段只改这里，connect() 幂等执行
+MIGRATE_COLS = {
+    "online": "INTEGER DEFAULT 1",
+    "last_seen": "TEXT",
+    "shutter_s": "REAL",
+    "ev": "REAL",
+    "meter": "TEXT",
+    "wb": "TEXT",
+    "prog": "TEXT",
+    "body_sn": "TEXT",
+    # 外部工具汇总列（详细测量在 tool_measurements 表）
+    "q_eye": "REAL",
+    "q_eye_src": "TEXT",
+    "species_alt": "TEXT",
+    "species_alt_p": "REAL",
+    "species_alt_src": "TEXT",
+    # v5 · BirdTrace 10480 类识别（独立列，绝不覆盖 species_ai）
+    "species_bt": "TEXT",
+    "species_bt_p": "REAL",
+    "species_bt_top3": "TEXT",
+    "species_bt_at": "TEXT",
+    # v5 · 多模型融合结论（可追溯：来源与参与模型）
+    "species_ens": "TEXT",
+    "species_ens_p": "REAL",
+    "species_ens_src": "TEXT",
+    "species_ens_agree": "INTEGER",
+    # v5 · 姿态 / 鸟眼 / 动作
+    "pose_at": "TEXT",
+    "pose_src": "TEXT",
+    "eye_l_vis": "REAL",
+    "eye_r_vis": "REAL",
+    "beak_vis": "REAL",
+    "head_sharp": "REAL",
+    "q_head": "REAL",
+    "pose_kp": "TEXT",
+    "action": "TEXT",
+    "action_p": "REAL",
+    "flight_p": "REAL",
+    # v5 · 主体裁剪参考尺寸（头部锐度的尺寸补偿要用）
+    "roi_px": "REAL",
+    # v6 · AI 连拍组裁决（把同组多张一起发给视觉大模型，回填到每张）
+    "species_ai2": "TEXT",        # AI 裁决的中文名（刻意与 CLIP 的 species_ai 区分）
+    "species_ai2_p": "REAL",      # AI 给的置信度
+    "species_ai2_sci": "TEXT",    # 学名（跨模型对齐最可靠的键）
+    "species_ai2_en": "TEXT",     # 英文名
+    "species_ai2_alt": "TEXT",    # 备选物种 JSON
+    "species_ai2_reason": "TEXT", # 判断依据
+    "species_ai2_feat": "TEXT",   # 关键特征 JSON
+    "species_ai2_at": "TEXT",     # 裁决时间
+    "species_ai2_run": "INTEGER", # 对应 bird_arbitration.id
+    "species_ai2_vote": "TEXT",   # AI 裁决相对原有模型的结论：confirm|correct|new|unsure
+    "species_ai2_stab": "REAL",   # 自洽率 0-1（多次采样里投给最终结论的比例）
+    # v8 · birder 开源框架（eu-common 707类 / il-all 550类 两个模型）
+    "species_bd": "TEXT",         # birder 英文名
+    "species_bd_p": "REAL",
+    "species_bd_zh": "TEXT",      # 映射回中文（能对上才填）
+    "species_bd_top3": "TEXT",
+    "species_bd_src": "TEXT",     # 哪个权重（eu-common / il-all）
+    "species_bd_at": "TEXT",
+    # v8 · AI 扩展判断：年龄/性别/姿态/生境/羽色/行为/画质
+    "ai_age": "TEXT",             # 成鸟|亚成鸟|幼鸟|雏鸟|不确定
+    "ai_sex": "TEXT",             # 雄|雌|不确定（雌雄异色种才有意义）
+    "ai_pose": "TEXT",            # 正面|侧面|背面|飞行|觅食|理羽|鸣叫|求偶
+    "ai_habitat": "TEXT",         # 生境：芦苇丛|水面|树枝|草地|岩壁|空中...
+    "ai_plumage": "TEXT",         # 羽色/羽饰描述
+    "ai_behavior": "TEXT",        # 行为
+    "ai_quality": "TEXT",         # 可辨识度：优|良|中|差
+    "ai_quality_reason": "TEXT",  # 为什么
+    "ai_sex_conf": "REAL",        # 性别判断置信
+    "ai_age_conf": "REAL",        # 年龄判断置信
+    "ai_extra_at": "TEXT",
+    "ai_extra_run": "INTEGER",
+    "ai_age_sex_reason": "TEXT",  # 年龄/性别判断依据（引用第几张的什么特征）
+    "ai_extra_imgs": "INTEGER",   # 本次判断送了几张图
+}
+def connect(db):
+    con = sqlite3.connect(db, timeout=60)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    # 老库自动补列（幂等）
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(photos)")}
+        if cols:
+            added = []
+            for c, t in MIGRATE_COLS.items():
+                if c not in cols:
+                    con.execute("ALTER TABLE photos ADD COLUMN %s %s" % (c, t))
+                    added.append(c)
+            if added:
+                con.commit()
+                print("[schema] 补列: %s" % ", ".join(added))
+        # 外部工具测量表（老库也能自动建）
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS tool_runs (
+            id INTEGER PRIMARY KEY, tool TEXT NOT NULL, version TEXT,
+            started TEXT, finished TEXT, n_images INTEGER DEFAULT 0,
+            n_ok INTEGER DEFAULT 0, params TEXT, note TEXT);
+        CREATE TABLE IF NOT EXISTS tool_measurements (
+            id INTEGER PRIMARY KEY,
+            photo_id INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+            run_id INTEGER NOT NULL REFERENCES tool_runs(id) ON DELETE CASCADE,
+            tool TEXT NOT NULL,
+            quality REAL, quality_label TEXT,
+            q_eye REAL, q_eye_grade INTEGER,
+            eye_metrics TEXT, keypoints TEXT,
+            species TEXT, species_p REAL, species_top3 TEXT,
+            aesthetics REAL, flight INTEGER, af_point TEXT,
+            over REAL, under REAL, raw TEXT, created_at TEXT,
+            UNIQUE(photo_id, run_id));
+        CREATE INDEX IF NOT EXISTS ix_tm_photo ON tool_measurements(photo_id);
+        CREATE INDEX IF NOT EXISTS ix_tm_run ON tool_measurements(run_id);
+        """)
+        # v6 · AI 连拍组裁决：一次裁决一行（以「组」为粒度，不是以「张」为粒度）
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS bird_arbitration (
+            id          INTEGER PRIMARY KEY,
+            group_id    INTEGER,
+            n_photos    INTEGER DEFAULT 0,
+            photo_ids   TEXT,
+            model       TEXT,
+            prompt_ver  TEXT,
+            -- AI 返回
+            species_zh  TEXT,
+            species_en  TEXT,
+            scientific  TEXT,
+            confidence  REAL,
+            reason      TEXT,
+            features    TEXT,
+            alternatives TEXT,
+            raw_json    TEXT,
+            -- 上下文：裁决前的模型分歧情况
+            models_seen TEXT,
+            prev_ens    TEXT,
+            prev_bt     TEXT,
+            prev_373    TEXT,
+            -- 结论标记
+            verdict     TEXT,
+            -- 自洽性采样（单次调用有方差，实测 G52 三次出现两种答案）
+            n_samples   INTEGER DEFAULT 1,
+            consensus   TEXT,
+            samples     TEXT,
+            -- 运行信息
+            latency_ms  INTEGER,
+            tokens_in   INTEGER,
+            tokens_out  INTEGER,
+            reasoning_tokens INTEGER,
+            ok          INTEGER DEFAULT 1,
+            err         TEXT,
+            created_at  TEXT
+        );
+        CREATE INDEX IF NOT EXISTS ix_arb_group ON bird_arbitration(group_id);
+        CREATE INDEX IF NOT EXISTS ix_arb_verdict ON bird_arbitration(verdict);
+        CREATE INDEX IF NOT EXISTS ix_arb_created ON bird_arbitration(created_at);
+        """)
+        # 老表补列（v6 后续加过 n_samples/consensus/samples，幂等补齐）
+        _arb_cols = {r[1] for r in con.execute("PRAGMA table_info(bird_arbitration)")}
+        _arb_need = {"n_samples": "INTEGER DEFAULT 1", "consensus": "TEXT", "samples": "TEXT"}
+        _arb_added = []
+        for _c, _t in _arb_need.items():
+            if _arb_cols and _c not in _arb_cols:
+                con.execute("ALTER TABLE bird_arbitration ADD COLUMN %s %s" % (_c, _t))
+                _arb_added.append(_c)
+        if _arb_added:
+            con.commit()
+            print("[schema] bird_arbitration 补列: %s" % ", ".join(_arb_added))
+        # 标记数据库 schema 版本（与代码版本解耦）
+        if con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            con.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+        con.commit()
+    except sqlite3.Error as e:
+        print("[schema] 补列/建表失败: %s" % e)
+    return con
+
+
+# 扫描时跳过的目录（相机生成物、系统目录、回收站）
+SKIP_DIRS = {"System Volume Information", "$RECYCLE.BIN", "resources",
+             "__pycache__", ".git", ".thumbnails", "@eaDir"}
+MIN_BYTES = 30 * 1024      # 小于 30KB 的当缩略图/图标，不入库
+
+
+# ============================== 图像 / 检测 worker ==============================
+
+_m = None
+_cfg = {}
+
+
+def _worker_init(cfg):
+    """每个子进程初始化：加载模型、限制线程"""
+    global _m, _cfg
+    _cfg = cfg
+    import torch
+    torch.set_num_threads(1)
+    from ultralytics import YOLO
+    _m = YOLO(cfg.get("model") or MODEL)
+
+
+def load_preview(path, ext):
+    """抽可检测的预览图：RAW 取内嵌 JPEG（快 7 倍），位图直接读"""
+    import numpy as np
+    import cv2
+    if ext in RAW_EXT:
+        import rawpy
+        try:
+            with rawpy.imread(path) as r:
+                th = r.extract_thumb()
+            if th.format == rawpy.ThumbFormat.JPEG:
+                img = cv2.imdecode(np.frombuffer(th.data, np.uint8), cv2.IMREAD_COLOR)
+            else:
+                img = cv2.cvtColor(th.data, cv2.COLOR_RGB2BGR)
+            if img is not None and img.size:
+                return img
+        except Exception:
+            pass
+        # 退化：半尺寸解码
+        with rawpy.imread(path) as r:
+            rgb = r.postprocess(half_size=True, use_camera_wb=True, no_auto_bright=False)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    buf = np.fromfile(path, dtype=np.uint8)      # 支持中文路径
+    return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+
+def shutter_to_sec(s):
+    """'1/2000' -> 0.0005；'0.6' -> 0.6；'2' -> 2.0"""
+    if not s:
+        return None
+    s = str(s).strip()
+    try:
+        if "/" in s:
+            a, b = s.split("/")[:2]
+            a, b = float(a), float(b)
+            return a / b if b else None
+        return float(s)
+    except Exception:
+        return None
+
+
+def read_exif(path):
+    """读关键 EXIF，失败返回空字典"""
+    out = {}
+    try:
+        import exifread
+        with open(path, 'rb') as f:
+            tags = exifread.process_file(f, details=False)
+
+        def num(k):
+            v = tags.get(k)
+            if v is None:
+                return None
+            s = str(v).strip()
+            if '/' in s:
+                a, b = s.split('/')[:2]
+                try:
+                    return float(a) / float(b) if float(b) else None
+                except Exception:
+                    return None
+            try:
+                return float(s)
+            except Exception:
+                return None
+
+        out["shot_at"] = str(tags.get('EXIF DateTimeOriginal') or tags.get('Image DateTime') or '')
+        out["iso"] = num('EXIF ISOSpeedRatings')
+        # 望远镜直焦（无电子触点）机身记 FNumber/FocalLength = 0，语义上算缺失
+        fn = num('EXIF FNumber')
+        out["fnum"] = fn if fn and fn > 0 else None
+        fo = num('EXIF FocalLength')
+        out["focal"] = fo if fo and fo > 0 else None
+        out["shutter"] = str(tags.get('EXIF ExposureTime') or '')
+        out["shutter_s"] = shutter_to_sec(out["shutter"])
+        out["lens"] = str(tags.get('EXIF LensModel') or tags.get('MakerNote LensType') or '')
+        out["camera"] = str(tags.get('Image Model') or '')
+        out["ev"] = num('EXIF ExposureBiasValue')
+        out["meter"] = str(tags.get('EXIF MeteringMode') or '')
+        out["wb"] = str(tags.get('EXIF WhiteBalance') or '')
+        out["prog"] = str(tags.get('EXIF ExposureProgram') or '')
+        out["body_sn"] = str(tags.get('EXIF BodySerialNumber') or '')
+        if not out["shot_at"]:
+            out["shot_at"] = None
+    except Exception:
+        pass
+    return out
+
+
+def plausible(box, W, H):
+    x1, y1, x2, y2 = box
+    w, h = x2 - x1, y2 - y1
+    if w < 12 or h < 12:
+        return False
+    if not (0.25 <= w / max(1e-6, h) <= 4.0):
+        return False
+    frac = w * h / max(1.0, W * H)
+    return 0.0002 <= frac <= 0.25
+
+
+def _qf(g):
+    import numpy as np
+    import cv2
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.hypot(gx, gy)
+    std = float(g.std()) + 1e-6
+    return float(np.percentile(mag, 99.9)) / std
+
+
+def quality(gray, box, target=512):
+    """框内归一化锐度（框内缩 8% 避边）+ 中心锐度比"""
+    import numpy as np
+    import cv2
+    H, W = gray.shape
+    x1, y1, x2, y2 = [float(v) for v in box]
+    dx, dy = (x2 - x1) * 0.08, (y2 - y1) * 0.08
+    x1, y1, x2, y2 = int(x1 + dx), int(y1 + dy), int(x2 - dx), int(y2 - dy)
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(W, x2), min(H, y2)
+    if x2 - x1 < 16 or y2 - y1 < 16:
+        return {}
+    roi = gray[y1:y2, x1:x2].astype(np.float32)
+    h, w = roi.shape
+    sc = target / max(h, w)
+    ip = cv2.INTER_AREA if sc < 1 else cv2.INTER_CUBIC
+    full = cv2.resize(roi, (max(8, int(w * sc)), max(8, int(h * sc))), interpolation=ip)
+    lap = cv2.Laplacian(full, cv2.CV_32F, ksize=3)
+    std = float(roi.std()) + 1e-6
+    # 中心 50%
+    ch, cw = int(h * 0.5), int(w * 0.5)
+    cy0, cx0 = (h - ch) // 2, (w - cw) // 2
+    croi = roi[cy0:cy0 + ch, cx0:cx0 + cw]
+    csc = 384 / max(1, max(ch, cw))
+    cip = cv2.INTER_AREA if csc < 1 else cv2.INTER_CUBIC
+    cen = cv2.resize(croi, (max(8, int(cw * csc)), max(8, int(ch * csc))), interpolation=cip)
+    q_full = _qf(full)
+    q_cen = _qf(cen)
+    return {
+        "q_focus": q_full,
+        "q_lap": float(lap.var()) / (std * std),
+        "roi_std": std,
+        "center_ratio": q_cen / max(1e-6, q_full),
+        "over": float((gray >= 245).mean() * 100),
+        "under": float((gray <= 12).mean() * 100),
+    }
+
+
+def process_one(path):
+    """单张：EXIF + 预览 + 检测 + 质量，返回入库字典"""
+    import numpy as np
+    import cv2
+    name = os.path.basename(path)
+    ext = os.path.splitext(name)[1].lower()
+    out = {"path": path, "name": name, "ext": ext, "ok": False}
+    out.update(read_exif(path))
+    try:
+        img = load_preview(path, ext)
+    except Exception as e:
+        out["err"] = "preview: %s" % e
+        return out
+    if img is None or not getattr(img, "size", 0):
+        out["err"] = "decode"
+        return out
+    H, W = img.shape[:2]
+    out.update({"W": W, "H": H})
+    conf_th = _cfg.get("conf", 0.30)
+    imgsz = _cfg.get("imgsz", 1280)
+    try:
+        res = _m.predict(img, imgsz=imgsz, conf=conf_th, verbose=False, device="cpu")[0]
+    except Exception as e:
+        out["err"] = "predict: %s" % e
+        return out
+    dets = []
+    if res.boxes is not None and len(res.boxes):
+        for b in res.boxes:
+            c = float(b.conf[0])
+            cls = int(b.cls[0])
+            nm = str(res.names.get(cls, cls)).lower()
+            if "bird" not in nm:
+                continue
+            x1, y1, x2, y2 = [float(v) for v in b.xyxy[0].tolist()]
+            ok = plausible((x1, y1, x2, y2), W, H)
+            dets.append({"conf": c, "box": [x1, y1, x2, y2], "ok": int(ok),
+                         "box_long": max(x2 - x1, y2 - y1),
+                         "box_frac": (x2 - x1) * (y2 - y1) / max(1.0, W * H)})
+    good = [d for d in dets if d["ok"]]
+    out["dets"] = dets
+    if not good:
+        out["status"] = "nobird"
+        out["ok"] = True
+        return out
+    best = max(good, key=lambda d: d["conf"])
+    out["status"] = "bird"
+    out["conf"] = best["conf"]
+    out["box"] = best["box"]
+    out["box_long"] = best["box_long"]
+    out["box_frac"] = best["box_frac"]
+    out["n_bird"] = len(good)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    try:
+        out.update(quality(gray, best["box"]))
+    except Exception as e:
+        out["err"] = "quality: %s" % e
+    out["ok"] = True
+    return out
+
+
+# ============================== scan / process ==============================
+
+def iter_files(root, recursive):
+    if os.path.isfile(root):
+        yield root
+        return
+    if recursive:
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if d not in SKIP_DIRS]
+            for fn in fns:
+                if os.path.splitext(fn)[1].lower() not in ALL_EXT:
+                    continue
+                p = os.path.join(dp, fn)
+                try:
+                    if os.path.getsize(p) < MIN_BYTES:
+                        continue
+                except OSError:
+                    continue
+                yield p
+    else:
+        for fn in sorted(os.listdir(root)):
+            p = os.path.join(root, fn)
+            if not os.path.isfile(p) or os.path.splitext(fn)[1].lower() not in ALL_EXT:
+                continue
+            try:
+                if os.path.getsize(p) < MIN_BYTES:
+                    continue
+            except OSError:
+                continue
+            yield p
+
+
+def cmd_scan(args):
+    con = connect(args.db)
+    t0 = time.time()
+    cur = con.execute("INSERT INTO imports(src,started,note) VALUES(?,?,?)",
+                      (args.src, datetime.now().isoformat(timespec='seconds'), "scan"))
+    iid = cur.lastrowid
+    con.commit()
+
+    # 已存在的 (path -> size,mtime)
+    have = {r[0]: (r[1], r[2]) for r in con.execute("SELECT path,size,mtime FROM photos")}
+    seen = new = upd = 0
+    batch = []
+    now = datetime.now().isoformat(timespec='seconds')
+    for p in iter_files(args.src, args.recursive):
+        seen += 1
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        key = os.path.abspath(p)
+        old = have.get(key)
+        if old and int(old[0] or 0) == st.st_size and abs((old[1] or 0) - st.st_mtime) < 1:
+            continue
+        batch.append((key, os.path.dirname(key), os.path.basename(key),
+                      os.path.splitext(key)[1].lower(), st.st_size, st.st_mtime, iid, now))
+        if len(batch) >= 2000:
+            _upsert_batch(con, batch)
+            new += len(batch)
+            batch = []
+    if batch:
+        _upsert_batch(con, batch)
+        new += len(batch)
+
+    con.execute("UPDATE imports SET finished=?, n_seen=?, n_new=? WHERE id=?",
+                (datetime.now().isoformat(timespec='seconds'), seen, new, iid))
+    con.commit()
+    tot = con.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+    print("扫描 %d 个文件，新增/更新 %d，库内共 %d 张，用时 %.1fs" % (seen, new, tot, time.time() - t0))
+    con.close()
+    return new
+
+
+def _upsert_batch(con, batch):
+    con.executemany("""
+        INSERT INTO photos(path,dir,name,ext,size,mtime,import_id,created_at,status,online)
+        VALUES(?,?,?,?,?,?,?,?,'pending',1)
+        ON CONFLICT(path) DO UPDATE SET
+            size=excluded.size, mtime=excluded.mtime, online=1, last_seen=excluded.created_at,
+            status=CASE WHEN photos.size<>excluded.size OR abs(photos.mtime-excluded.mtime)>1
+                        THEN 'pending' ELSE photos.status END
+    """, batch)
+    con.commit()
+
+
+def cmd_relocate(args):
+    """换盘/搬移后，把旧记录的 path 改写到新位置（按 文件名+大小 匹配）。
+    检测结果、质量指标、评分、组号、人工标注全部保留，不重算。"""
+    con = connect(args.db)
+    root = os.path.abspath(args.src)
+    idx = {}
+    for r in con.execute("SELECT id,path,name,size,online,status FROM photos"):
+        idx.setdefault(r["name"], []).append(r)
+
+    now = datetime.now().isoformat(timespec='seconds')
+    moved, dup, nomatch, gone = [], [], [], []
+    for fp in iter_files(root, True):
+        fn = os.path.basename(fp)
+        try:
+            sz = os.stat(fp).st_size
+        except OSError:
+            continue
+        cands = [r for r in idx.get(fn, []) if int(r["size"] or 0) == sz]
+        if not cands:
+            nomatch.append(fp)
+            continue
+        if len(cands) > 1:
+            dup.append((fp, "同名同大小多条记录"))
+            continue
+        r = cands[0]
+        if os.path.abspath(r["path"]) == os.path.abspath(fp):
+            continue
+        if r["online"] and os.path.exists(r["path"]):
+            dup.append((fp, "原位仍存在：" + r["path"]))
+            continue
+        moved.append((fp, os.path.dirname(fp), os.path.splitext(fp)[1].lower(),
+                      os.stat(fp).st_mtime, now, r["id"]))
+
+    if args.dry_run:
+        print("[dry-run] 可恢复 %d，重复副本 %d，无匹配 %d" % (len(moved), len(dup), len(nomatch)))
+        for x in moved[:5]:
+            print("   ", x[0])
+        con.close()
+        return
+
+    con.executemany("""UPDATE photos SET path=?, dir=?, ext=?, mtime=?, online=1, last_seen=?
+                       WHERE id=?""", moved)
+    con.commit()
+    print("重定位 %d 条（检测/评分/标注保留）" % len(moved))
+    if dup:
+        print("  跳过重复副本 %d（原位文件仍在）" % len(dup))
+        for x in dup[:3]:
+            print("    ", x[0], "|", x[1])
+    if nomatch:
+        print("  无匹配 %d（需 scan 新增）" % len(nomatch))
+    con.close()
+
+
+def cmd_verify(args):
+    """核对源文件是否还在：换卡/搬移/删除后标记 online=0，历史标注保留"""
+    con = connect(args.db)
+    rows = list(con.execute("SELECT id,path FROM photos"))
+    now = datetime.now().isoformat(timespec='seconds')
+    on, off = [], []
+    for pid, p in rows:
+        try:
+            os.stat(p)
+            on.append((now, pid))
+        except OSError:
+            off.append((pid,))
+    con.executemany("UPDATE photos SET online=1, last_seen=? WHERE id=?", on)
+    con.executemany("UPDATE photos SET online=0 WHERE id=?", off)
+    con.commit()
+    con.close()
+    print("核对 %d 条：在线 %d，失效 %d" % (len(rows), len(on), len(off)))
+    if off:
+        print("  失效记录保留在库里（online=0），查询时加 WHERE online=1 过滤")
+
+
+def cmd_process(args):
+    from multiprocessing import Pool
+    con = connect(args.db)
+    q = "SELECT id,path,ext FROM photos WHERE status='pending'"
+    if args.retry:
+        q = "SELECT id,path,ext FROM photos WHERE status IN ('pending','failed')"
+    if args.limit:
+        q += " LIMIT %d" % args.limit
+    rows = [tuple(r) for r in con.execute(q)]
+    total = len(rows)
+    if not total:
+        print("没有待处理照片（全部已完成）")
+        con.close()
+        return
+    cfg = {"model": args.model, "conf": args.conf, "imgsz": args.imgsz}
+    print("待处理 %d 张，%d 进程，模型 %s" % (total, args.jobs, os.path.basename(cfg["model"])))
+    t0 = time.time()
+    done = nb = nf = 0
+    buf = []
+    with Pool(args.jobs, initializer=_worker_init, initargs=(cfg,)) as pool:
+        for r in pool.imap_unordered(process_one, [x[1] for x in rows], chunksize=4):
+            done += 1
+            buf.append(r)
+            if r.get("status") == "bird":
+                nb += 1
+            elif not r.get("ok"):
+                nf += 1
+            if len(buf) >= 50:
+                _write_results(con, buf)
+                buf = []
+            if done % 100 == 0 or done == total:
+                el = time.time() - t0
+                eta = el / done * (total - done)
+                print("  %d/%d  鸟 %d  失败 %d  %.0fs  ETA %.0fs"
+                      % (done, total, nb, nf, el, eta), flush=True)
+    if buf:
+        _write_results(con, buf)
+    print("完成 %d 张：有鸟 %d (%.1f%%)，无鸟 %d，失败 %d，用时 %.1f 分钟"
+          % (total, nb, 100.0 * nb / max(1, total), total - nb - nf, nf, (time.time() - t0) / 60))
+    con.close()
+
+
+def _write_results(con, buf):
+    now = datetime.now().isoformat(timespec='seconds')
+    for r in buf:
+        row = con.execute("SELECT id FROM photos WHERE path=?", (r["path"],)).fetchone()
+        if not row:
+            continue
+        pid = row[0]
+        if not r.get("ok"):
+            con.execute("UPDATE photos SET status='failed', err=?, processed_at=? WHERE id=?",
+                        (r.get("err", "?")[:300], now, pid))
+            continue
+        con.execute("""UPDATE photos SET
+            status=?, n_bird=?, conf=?, box=?, box_long=?, box_frac=?,
+            q_focus=?, q_lap=?, roi_std=?, center_ratio=?, over=?, under=?,
+            W=COALESCE(?,W), H=COALESCE(?,H),
+            shot_at=COALESCE(?,shot_at), iso=COALESCE(?,iso), fnum=COALESCE(?,fnum),
+            focal=COALESCE(?,focal), shutter=COALESCE(NULLIF(?,''),shutter),
+            shutter_s=COALESCE(?,shutter_s),
+            lens=COALESCE(NULLIF(?,''),lens), camera=COALESCE(NULLIF(?,''),camera),
+            ev=COALESCE(?,ev), meter=COALESCE(NULLIF(?,''),meter),
+            wb=COALESCE(NULLIF(?,''),wb), prog=COALESCE(NULLIF(?,''),prog),
+            body_sn=COALESCE(NULLIF(?,''),body_sn),
+            err=NULL, processed_at=?
+            WHERE id=?""",
+                    (r.get("status", "nobird"), r.get("n_bird", 0), r.get("conf"),
+                     json.dumps(r["box"]) if r.get("box") else None,
+                     r.get("box_long"), r.get("box_frac"),
+                     r.get("q_focus"), r.get("q_lap"), r.get("roi_std"),
+                     r.get("center_ratio"), r.get("over"), r.get("under"),
+                     r.get("W"), r.get("H"),
+                     r.get("shot_at"), r.get("iso"), r.get("fnum"), r.get("focal"),
+                     r.get("shutter"), r.get("shutter_s"),
+                     r.get("lens"), r.get("camera"),
+                     r.get("ev"), r.get("meter"), r.get("wb"), r.get("prog"),
+                     r.get("body_sn"),
+                     now, pid))
+        con.execute("DELETE FROM detections WHERE photo_id=?", (pid,))
+        for d in r.get("dets", []):
+            con.execute("""INSERT INTO detections(photo_id,conf,x1,y1,x2,y2,box_long,box_frac,ok)
+                           VALUES(?,?,?,?,?,?,?,?,?)""",
+                        (pid, d["conf"], d["box"][0], d["box"][1], d["box"][2], d["box"][3],
+                         d["box_long"], d["box_frac"], d["ok"]))
+    con.commit()
+
+
+# ============================== group / score ==============================
+
+def cmd_group(args):
+    """连拍分组。默认增量：只处理尚未分组的帧，已有组号永不变动。
+    --rebuild 才全量重排（组号会变，慎用）。"""
+    con = connect(args.db)
+    gap = args.gap
+
+    if args.rebuild:
+        con.execute("DELETE FROM groups")
+        con.execute("UPDATE photos SET group_id=NULL")
+        con.commit()
+
+    rows = [tuple(r) for r in con.execute("""
+        SELECT id, dir, shot_at FROM photos
+        WHERE status='bird' AND shot_at IS NOT NULL AND group_id IS NULL
+        ORDER BY shot_at, dir, id""")]
+
+    if not rows:
+        con.close()
+        print("没有待分组的有鸟照片（全部已分组）")
+        return
+
+    # 1. 新帧自己先按 gap 连成临时组
+    tmp = []
+    cur = []
+    last_t = last_dir = None
+    for pid, d, t in rows:
+        tt = _parse_dt(t)
+        if cur and (d != last_dir or (tt and last_t and (tt - last_t).total_seconds() > gap)):
+            tmp.append(cur)
+            cur = []
+        cur.append((pid, d, t, tt))
+        last_dir, last_t = d, tt
+    if cur:
+        tmp.append(cur)
+
+    # 2. 每个临时组尝试并入已有组（同 dir，端点差 <= gap）
+    nid = con.execute("SELECT COALESCE(MAX(id),0) FROM groups").fetchone()[0]
+    new_cnt = merge_cnt = 0
+    for g in tmp:
+        d = g[0][1]
+        t_first, t_last = g[0][3], g[-1][3]
+        hit = None
+        if t_first and t_last:
+            for r in con.execute("SELECT id,t0,t1 FROM groups WHERE dir=?", (d,)):
+                a, b = _parse_dt(r["t0"]), _parse_dt(r["t1"])
+                if not a or not b:
+                    continue
+                if abs((t_first - b).total_seconds()) <= gap or abs((t_last - a).total_seconds()) <= gap:
+                    hit = r["id"]
+                    break
+        if hit:
+            con.execute("""UPDATE groups SET
+                t0=MIN(t0,?), t1=MAX(t1,?),
+                n=(SELECT COUNT(*) FROM photos WHERE group_id=?) WHERE id=?""",
+                        (g[0][2], g[-1][2], hit, hit))
+            gid = hit
+            merge_cnt += 1
+        else:
+            nid += 1
+            gid = nid
+            con.execute("INSERT INTO groups(id,dir,t0,t1,n) VALUES(?,?,?,?,?)",
+                        (gid, d, g[0][2], g[-1][2], len(g)))
+            new_cnt += 1
+        con.executemany("UPDATE photos SET group_id=? WHERE id=?", [(gid, x[0]) for x in g])
+
+    # 修 n
+    con.execute("UPDATE groups SET n=(SELECT COUNT(*) FROM photos WHERE photos.group_id=groups.id)")
+    con.commit()
+    tot = con.execute("SELECT COUNT(*) FROM groups").fetchone()[0]
+    con.close()
+    print("增量分组：处理 %d 帧 → 新建 %d 组，并入已有 %d 组；库内共 %d 组"
+          % (len(rows), new_cnt, merge_cnt, tot))
+
+
+def _parse_dt(s):
+    if not s:
+        return None
+    for f in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y:%m:%d %H:%M:%S.%f"):
+        try:
+            return datetime.strptime(s, f)
+        except Exception:
+            pass
+    try:
+        return datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+def pct_rank(a):
+    import numpy as np
+    a = np.asarray(a, float)
+    if len(a) == 0:
+        return a
+    if len(a) == 1:
+        return np.array([100.0])
+    return a.argsort().argsort() / (len(a) - 1) * 100
+
+
+def cmd_score(args):
+    import numpy as np
+    con = connect(args.db)
+    rows = list(con.execute("""
+        SELECT id, group_id, q_focus, conf, box_long, W, over, under
+        FROM photos WHERE status='bird' AND online=1"""))
+    if not rows:
+        print("没有有鸟照片可评分")
+        con.close()
+        return
+    qf = [r["q_focus"] or 0 for r in rows]
+    cf = [r["conf"] or 0 for r in rows]
+    gq = dict(zip([r["id"] for r in rows], pct_rank(qf)))
+    gc = dict(zip([r["id"] for r in rows], pct_rank(cf)))
+
+    by_group = {}
+    for r in rows:
+        by_group.setdefault(r["group_id"], []).append(r)
+    lp = {}
+    for g, rs in by_group.items():
+        pr = pct_rank([r["q_focus"] or 0 for r in rs])
+        for r, v in zip(rs, pr):
+            lp[r["id"]] = float(v)
+
+    def size_score(px):
+        lo, hi = math.log10(300), math.log10(2400)
+        return float(np.clip((math.log10(max(px or 1, 1)) - lo) / (hi - lo), 0, 1) * 100)
+
+    upd = []
+    for r in rows:
+        s_focus = 0.6 * lp[r["id"]] + 0.4 * gq[r["id"]]
+        s_size = size_score(r["box_long"])
+        s_conf = gc[r["id"]]
+        s_exp = float(np.clip(100 - (r["over"] or 0) * 8 - (r["under"] or 0) * 4, 0, 100))
+        total = s_focus * 0.50 + s_size * 0.25 + s_conf * 0.15 + s_exp * 0.10
+        upd.append((round(total, 1), r["id"]))
+    con.executemany("UPDATE photos SET score=? WHERE id=?", upd)
+    con.commit()
+    s = np.array([u[0] for u in upd])
+    print("评分完成 %d 张：最高 %.1f，中位 %.1f，最低 %.1f" % (len(upd), s.max(), np.median(s), s.min()))
+    con.close()
+
+
+# ============================== stats ==============================
+
+def cmd_stats(args):
+    con = connect(args.db)
+    g = lambda q: con.execute(q).fetchone()[0]
+    print("=" * 62)
+    print("鸟片库  %s" % os.path.abspath(args.db))
+    print("=" * 62)
+    print("照片总数      %6d" % g("SELECT COUNT(*) FROM photos"))
+    for st in ("pending", "bird", "nobird", "failed"):
+        print("  %-10s  %6d" % (st, g("SELECT COUNT(*) FROM photos WHERE status='%s'" % st)))
+    n_off = g("SELECT COUNT(*) FROM photos WHERE online=0")
+    if n_off:
+        print("  %-10s  %6d  (换卡/搬移/删除，记录保留)" % ("失效", n_off))
+        print("  %-10s  %6d" % ("当前可用", g("SELECT COUNT(*) FROM photos WHERE online=1")))
+    nb = g("SELECT COUNT(*) FROM photos WHERE status='bird'")
+    tot = g("SELECT COUNT(*) FROM photos")
+    if tot:
+        print("检出率        %6.1f%%" % (100.0 * nb / tot))
+    print("连拍组        %6d" % g("SELECT COUNT(*) FROM groups"))
+    print("人工标注      %6d" % g("SELECT COUNT(*) FROM labels"))
+    print("导入批次      %6d" % g("SELECT COUNT(*) FROM imports"))
+    print()
+    rows = list(con.execute("""
+        SELECT substr(shot_at,1,10) d, COUNT(*) n,
+               SUM(CASE WHEN status='bird' THEN 1 ELSE 0 END) nb
+        FROM photos WHERE shot_at IS NOT NULL GROUP BY d ORDER BY d"""))
+    if rows:
+        print("按拍摄日：")
+        print("  %-12s %6s %6s %7s" % ("日期", "张数", "有鸟", "检出率"))
+        for r in rows:
+            print("  %-12s %6d %6d %6.1f%%" % (r["d"], r["n"], r["nb"], 100.0 * r["nb"] / max(1, r["n"])))
+        print()
+    rows = list(con.execute("""
+        SELECT species, COUNT(*) n FROM labels
+        WHERE species IS NOT NULL AND species<>'' GROUP BY species ORDER BY n DESC"""))
+    if rows:
+        print("已标注物种：")
+        for r in rows:
+            print("  %-16s %4d" % (r["species"], r["n"]))
+        print()
+    r = con.execute("""SELECT COUNT(*) n, AVG(box_long) bl, AVG(score) sc
+                       FROM photos WHERE status='bird'""").fetchone()
+    if r["n"]:
+        print("有鸟帧鸟框长边均值 %.0f px，评分均值 %.1f" % (r["bl"] or 0, r["sc"] or 0))
+    con.close()
+
+
+# ============================== export ==============================
+
+def cmd_export(args):
+    import numpy as np
+    con = connect(args.db)
+    rows = list(con.execute("""
+        SELECT * FROM v_bird WHERE box IS NOT NULL AND score IS NOT NULL AND online=1
+        ORDER BY score DESC"""))
+    if not rows:
+        print("没有可导出的照片")
+        con.close()
+        return
+    # 剔除人工 reject
+    rows = [r for r in rows if r["verdict"] != "reject"]
+    if args.exclude:
+        bad = [x.strip() for x in args.exclude.split(",") if x.strip()]
+        before = len(rows)
+        rows = [r for r in rows if (r["species_final"] or "") not in bad]
+        print("排除物种 %s：%d → %d 张" % ("/".join(bad), before, len(rows)))
+    if args.exclude:
+        bad = [x.strip() for x in args.exclude.split(",") if x.strip()]
+        before = len(rows)
+        rows = [r for r in rows if (r["species_final"] or "") not in bad]
+        print("排除物种 %s：%d → %d 张" % ("/".join(bad), before, len(rows)))
+
+    # 已有 pick 标注时可直接按标注导出（忠实还原人工决策，不重算）
+    if args.use_labels:
+        picked = [r for r in rows if r["verdict"] == "pick"]
+        if not picked:
+            print("库里没有 pick 标注，退回按分数选")
+        else:
+            rows = picked
+            print("按人工标注导出：%d 张 pick" % len(picked))
+            _do_export(con, rows, args)
+            return
+
+    n_target = max(1, int(round(len(rows) * args.ratio)))
+    print("有鸟 %d 张，目标 %d 张（%.0f%%），每组上限 %d"
+          % (len(rows), n_target, args.ratio * 100, args.max_per_group))
+
+    pool = [r for r in rows if (r["box_long"] or 0) >= args.min_box]
+    if args.min_score is not None:
+        pool = [r for r in pool if (r["score"] or 0) >= args.min_score]
+    print("达标池 %d 张（鸟框>=%d）" % (len(pool), args.min_box))
+    if len(pool) < n_target:
+        print("  达标池不足，放宽为全部有鸟帧")
+        pool = rows
+
+    picks, cnt = [], {}
+    for r in pool:
+        if len(picks) >= n_target:
+            break
+        gid = r["group_id"]
+        if cnt.get(gid, 0) >= args.max_per_group:
+            continue
+        cnt[gid] = cnt.get(gid, 0) + 1
+        picks.append(r)
+    if len(picks) < n_target:
+        for r in pool:
+            if len(picks) >= n_target:
+                break
+            if r in picks:
+                continue
+            if cnt.get(r["group_id"], 0) >= args.max_per_group + 1:
+                continue
+            cnt[r["group_id"]] = cnt.get(r["group_id"], 0) + 1
+            picks.append(r)
+    picks.sort(key=lambda r: -(r["score"] or 0))
+    _do_export(con, picks, args)
+
+
+def _do_export(con, picks, args):
+    out = os.path.abspath(args.out)
+    d_full = os.path.join(out, "01_全幅")
+    d_crop = os.path.join(out, "02_裁切")
+    os.makedirs(d_full, exist_ok=True)
+    os.makedirs(d_crop, exist_ok=True)
+    if args.clean:
+        for d in (d_full, d_crop):
+            for f in os.listdir(d):
+                if f.lower().endswith(".jpg"):
+                    os.remove(os.path.join(d, f))
+
+    index = []
+    ok = 0
+    for rank, r in enumerate(picks, 1):
+        sp = r["species_final"] or r["species"] or "待定"
+        base = "%03d_G%03d_%s_%s" % (rank, r["group_id"] or 0,
+                                     os.path.splitext(r["name"])[0], _safe(sp))
+        try:
+            full, crop = _export_one(r, base, d_full, d_crop, args.jpeg_quality)
+        except Exception as e:
+            print("  ! %s 导出失败：%s" % (r["name"], e))
+            continue
+        ok += 1
+        index.append({
+            "排名": rank, "组": r["group_id"], "文件": r["name"], "目录": r["dir"],
+            "路径": r["path"], "时间": r["shot_at"], "总分": r["score"],
+            "检测置信度": r["conf"], "鸟框px": r["box_long"],
+            "画面占比%": round((r["box_frac"] or 0) * 100, 2),
+            "物种": sp,
+            "物种置信度": None if r["species_final_src"] == "human_label" else r["species_p"],
+            "物种来源": {"human_label": "人工确认", "human_global": "人工改正",
+                        "human_group": "人工改正", "clip": "CLIP"}.get(r["species_final_src"], r["species_final_src"]),
+            "对焦评分": r["q_focus"],
+            "快门": r["shutter"], "ISO": int(r["iso"]) if r["iso"] else None,
+            "光圈": r["fnum"],
+            "焦距mm": r["focal"], "EV": r["ev"], "测光": r["meter"],
+            "白平衡": r["wb"], "曝光模式": r["prog"], "镜头": r["lens"],
+            "机身": r["camera"],
+            "全幅": full, "裁切": crop,
+        })
+        if rank % 20 == 0:
+            print("  导出 %d/%d" % (rank, len(picks)), flush=True)
+
+    jp = os.path.join(out, "export_index.json")
+    json.dump(index, open(jp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    _write_csv(index, os.path.join(out, "清单.csv"))
+    print("\n导出 %d 张 → %s" % (ok, out))
+    print("  01_全幅/  02_裁切/  清单.csv  export_index.json")
+    con.close()
+
+
+def _safe(s):
+    for ch in '\\/:*?"<>|':
+        s = s.replace(ch, "_")
+    return s
+
+
+def _export_one(r, base, d_full, d_crop, q=95):
+    import numpy as np
+    import cv2
+    path = r["path"]
+    ext = r["ext"] or os.path.splitext(path)[1].lower()
+    # 全幅：RAW 用内嵌 JPEG 原样写；位图直接复制
+    full_img = None
+    if ext in RAW_EXT:
+        try:
+            import rawpy
+            with rawpy.imread(path) as rw:
+                th = rw.extract_thumb()
+            if th.format == rawpy.ThumbFormat.JPEG:
+                full_img = cv2.imdecode(np.frombuffer(th.data, np.uint8), cv2.IMREAD_COLOR)
+            else:
+                full_img = cv2.cvtColor(th.data, cv2.COLOR_RGB2BGR)
+        except Exception:
+            full_img = None
+    else:
+        full_img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+    if full_img is None:
+        raise RuntimeError("无法读取图像")
+    fp = os.path.join(d_full, base + ".jpg")
+    cv2.imencode(".jpg", full_img, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tofile(fp)
+
+    # 裁切：框外扩 12%，不放大
+    box = json.loads(r["box"])
+    H, W = full_img.shape[:2]
+    x1, y1, x2, y2 = box
+    bw, bh = x2 - x1, y2 - y1
+    px, py = bw * 0.12, bh * 0.12
+    X1, Y1 = max(0, int(x1 - px)), max(0, int(y1 - py))
+    X2, Y2 = min(W, int(x2 + px)), min(H, int(y2 + py))
+    if X2 - X1 < 8 or Y2 - Y1 < 8:
+        raise RuntimeError("裁切区域过小")
+    crop = full_img[Y1:Y2, X1:X2]
+    cp = os.path.join(d_crop, base + "_裁切.jpg")
+    cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tofile(cp)
+    return os.path.basename(fp), os.path.basename(cp)
+
+
+def _write_csv(index, path):
+    import csv
+    cols = ["排名", "组", "文件", "目录", "时间", "总分", "对焦评分", "检测置信度",
+            "鸟框px", "画面占比%", "物种", "物种置信度", "物种来源",
+            "快门", "ISO", "光圈", "焦距mm", "EV", "测光", "白平衡", "曝光模式",
+            "镜头", "机身", "全幅", "裁切", "路径"]
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for r in index:
+            w.writerow([r.get(c, "") for c in cols])
+
+
+# ============================== sql / label ==============================
+
+def cmd_sql(args):
+    con = connect(args.db)
+    cur = con.execute(args.query)
+    if cur.description:
+        cols = [d[0] for d in cur.description]
+        rows = cur.fetchall()
+        print(" | ".join(cols))
+        print("-" * 60)
+        for r in rows[:args.limit]:
+            print(" | ".join("" if v is None else str(v) for v in r))
+        if len(rows) > args.limit:
+            print("... 共 %d 行（--limit 调整）" % len(rows))
+    else:
+        con.commit()
+        print("影响 %d 行" % cur.rowcount)
+    con.close()
+
+
+def cmd_label(args):
+    """从 CSV 回写标注：列 file,species,verdict,reason,note"""
+    import csv
+    con = connect(args.db)
+    n = 0
+    with open(args.csv, encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            fn = row.get("file") or row.get("文件") or ""
+            if not fn:
+                continue
+            pid = con.execute("SELECT id FROM photos WHERE name=? LIMIT 1", (fn,)).fetchone()
+            if not pid:
+                print("  ? 找不到 %s" % fn)
+                continue
+            con.execute("""INSERT INTO labels(photo_id,species,verdict,reason,note,by,at)
+                           VALUES(?,?,?,?,?,?,?)
+                           ON CONFLICT(photo_id) DO UPDATE SET
+                             species=excluded.species, verdict=excluded.verdict,
+                             reason=excluded.reason, note=excluded.note,
+                             by=excluded.by, at=excluded.at""",
+                        (pid[0], row.get("species") or row.get("物种"),
+                         row.get("verdict") or row.get("判定"),
+                         row.get("reason") or row.get("原因"),
+                         row.get("note") or row.get("备注"),
+                         args.by, datetime.now().isoformat(timespec='seconds')))
+            n += 1
+    con.commit()
+    print("写入标注 %d 条" % n)
+    con.close()
+
+
+def cmd_exif(args):
+    """只回填 EXIF（快门/ISO/光圈/焦距/EV/测光/白平衡/镜头/机身SN）。
+    不读像素、不跑检测 —— 4600 张约 1 分钟。默认只补缺失字段。"""
+    from concurrent.futures import ThreadPoolExecutor
+    con = connect(args.db)
+    t0 = time.time()
+
+    sql = "SELECT id,path,ext FROM photos"
+    cond = []
+    if not args.force:
+        # 只挑有明显缺口的记录，避免全量重读网络盘
+        cond.append("(iso IS NULL OR shutter IS NULL OR shutter_s IS NULL "
+                    "OR lens IS NULL OR lens='' OR ev IS NULL)")
+    if args.online_only:
+        cond.append("online=1")
+    if args.where:
+        cond.append("(%s)" % args.where)
+    if cond:
+        sql += " WHERE " + " AND ".join(cond)
+    if args.limit:
+        sql += " LIMIT %d" % args.limit
+    rows = con.execute(sql).fetchall()
+    if not rows:
+        print("没有需要回填的记录")
+        con.close()
+        return
+    print("待回填 %d 张，%d 线程…" % (len(rows), args.jobs))
+
+    def work(r):
+        try:
+            return r[0], read_exif(r[1])
+        except Exception:
+            return r[0], {}
+
+    buf, done, ok_n = [], 0, 0
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        for pid, ex_d in ex.map(work, rows, chunksize=32):
+            done += 1
+            if ex_d:
+                ok_n += 1
+                buf.append((ex_d, pid))
+            if len(buf) >= 500:
+                _write_exif(con, buf)
+                buf = []
+            if done % 500 == 0:
+                el = time.time() - t0
+                print("  %d/%d  %.0fs  ETA %.0fs"
+                      % (done, len(rows), el, el / done * (len(rows) - done)), flush=True)
+    if buf:
+        _write_exif(con, buf)
+    con.commit()
+
+    print("回填完成：成功 %d / %d，用时 %.1f 秒" % (ok_n, len(rows), time.time() - t0))
+    print("字段覆盖：")
+    for c in ["iso", "fnum", "focal", "shutter", "shutter_s", "ev",
+              "meter", "wb", "prog", "lens", "camera", "body_sn"]:
+        n = con.execute("SELECT COUNT(*) FROM photos WHERE %s IS NOT NULL AND %s!=''" % (c, c)).fetchone()[0]
+        tot = con.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+        print("  %-10s %5d / %d  (%.0f%%)" % (c, n, tot, 100.0 * n / max(1, tot)))
+    con.close()
+
+
+def _write_exif(con, buf):
+    """COALESCE 保留已有非空值，只用新读到的补空"""
+    con.executemany("""UPDATE photos SET
+        shot_at=COALESCE(shot_at,?), iso=COALESCE(iso,?), fnum=COALESCE(fnum,?),
+        focal=COALESCE(focal,?), shutter=COALESCE(NULLIF(shutter,''),?),
+        shutter_s=COALESCE(shutter_s,?),
+        lens=COALESCE(NULLIF(lens,''),?), camera=COALESCE(NULLIF(camera,''),?),
+        ev=COALESCE(ev,?), meter=COALESCE(NULLIF(meter,''),?),
+        wb=COALESCE(NULLIF(wb,''),?), prog=COALESCE(NULLIF(prog,''),?),
+        body_sn=COALESCE(NULLIF(body_sn,''),?)
+        WHERE id=?""",
+                     [(d.get("shot_at"), d.get("iso"), d.get("fnum"), d.get("focal"),
+                       d.get("shutter"), d.get("shutter_s"), d.get("lens"), d.get("camera"),
+                       d.get("ev"), d.get("meter"), d.get("wb"), d.get("prog"),
+                       d.get("body_sn"), pid) for d, pid in buf])
+    con.commit()
+
+
+def cmd_init(args):
+    con = connect(args.db)
+    con.executescript(SCHEMA)
+    con.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+    con.commit()
+    con.close()
+    print("数据库已就绪：%s" % os.path.abspath(args.db))
+
+
+def cmd_version(args):
+    from _version import COMPONENTS, RELEASE_DATE, STATUS, describe
+    print(describe())
+    print("数据库：%s" % os.path.abspath(args.db))
+    if os.path.exists(args.db):
+        c = connect(args.db)
+        sv = c.execute("PRAGMA user_version").fetchone()[0]
+        print("schema 版本：%d（代码期望 %d）%s" %
+              (sv, SCHEMA_VERSION, "OK" if sv == SCHEMA_VERSION else "⚠ 需迁移"))
+        for k, v in SCHEMA_HISTORY.items():
+            print("  v%d %s%s" % (k, v, "  ← 当前" if k == sv else ""))
+        print("\n数据：")
+        for label, sql in [
+            ("照片总数", "SELECT COUNT(*) FROM photos"),
+            ("在线", "SELECT COUNT(*) FROM photos WHERE online=1"),
+            ("有鸟", "SELECT COUNT(*) FROM photos WHERE online=1 AND status='bird'"),
+            ("连拍组", "SELECT COUNT(DISTINCT group_id) FROM photos WHERE group_id IS NOT NULL"),
+            ("物种", "SELECT COUNT(DISTINCT species_final) FROM photos WHERE species_final IS NOT NULL"),
+            ("工具测量", "SELECT COUNT(*) FROM tool_measurements"),
+            ("工具运行", "SELECT COUNT(*) FROM tool_runs"),
+        ]:
+            print("  %-8s %s" % (label, c.execute(sql).fetchone()[0]))
+        c.close()
+    print("\n组件版本：")
+    for k, v in COMPONENTS.items():
+        print("  %-22s %s" % (k, v))
+    print("\n发布日期：%s   状态：%s" % (RELEASE_DATE, STATUS))
+    print("变更日志：CHANGELOG.md")
+
+
+# ============================== CLI ==============================
+
+def main():
+    ap = argparse.ArgumentParser(description="鸟片数据库")
+    ap.add_argument("--db", default=DEFAULT_DB, help="数据库路径")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="建库")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("version", help="查看版本与数据库状态")
+    p.set_defaults(func=cmd_version)
+
+    p = sub.add_parser("scan", help="扫描文件入库")
+    p.add_argument("src")
+    p.add_argument("--recursive", action="store_true")
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("process", help="检测+质量（耗 CPU）")
+    p.add_argument("--jobs", type=int, default=max(2, (os.cpu_count() or 4) - 1))
+    p.add_argument("--conf", type=float, default=0.30)
+    p.add_argument("--imgsz", type=int, default=1280)
+    p.add_argument("--model", default=MODEL)
+    p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--retry", action="store_true", help="含之前失败的")
+    p.set_defaults(func=cmd_process)
+
+    p = sub.add_parser("import", help="scan + process 一条龙")
+    p.add_argument("src")
+    p.add_argument("--recursive", action="store_true")
+    p.add_argument("--jobs", type=int, default=max(2, (os.cpu_count() or 4) - 1))
+    p.add_argument("--conf", type=float, default=0.30)
+    p.add_argument("--imgsz", type=int, default=1280)
+    p.add_argument("--model", default=MODEL)
+    p.set_defaults(func=None)   # 在 main 里特殊处理
+
+    p = sub.add_parser("group", help="连拍分组（默认增量，组号不变）")
+    p.add_argument("--gap", type=float, default=3.0, help="秒")
+    p.add_argument("--rebuild", action="store_true", help="全量重排，组号会变")
+    p.set_defaults(func=cmd_group)
+
+    p = sub.add_parser("score", help="重算评分")
+    p.set_defaults(func=cmd_score)
+
+    p = sub.add_parser("exif", help="回填 EXIF（快门/ISO/光圈/焦距/EV…）")
+    p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--force", action="store_true", help="全部重读，不只补缺失")
+    p.add_argument("--online-only", action="store_true", help="只处理源文件还在的")
+    p.add_argument("--where", default="", help="自定义 SQL 条件")
+    p.set_defaults(func=cmd_exif)
+
+    p = sub.add_parser("relocate", help="换盘/搬移后重新指向源文件")
+    p.add_argument("src", help="新的根目录")
+    p.add_argument("--dry-run", action="store_true", help="只预览不动库")
+    p.set_defaults(func=cmd_relocate)
+
+    p = sub.add_parser("verify", help="核对源文件是否还在")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("stats", help="统计")
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("export", help="导出精华")
+    p.add_argument("--out", required=True)
+    p.add_argument("--ratio", type=float, default=0.10)
+    p.add_argument("--max-per-group", type=int, default=3)
+    p.add_argument("--min-box", type=int, default=400)
+    p.add_argument("--min-score", type=float, default=None)
+    p.add_argument("--jpeg-quality", type=int, default=95)
+    p.add_argument("--clean", action="store_true", help="先清空目标目录旧 jpg")
+    p.add_argument("--use-labels", action="store_true", help="只用人工 pick 标注导出")
+    p.add_argument("--exclude", default="", help="排除的物种，逗号分隔")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("sql", help="直接查库")
+    p.add_argument("query")
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_sql)
+
+    p = sub.add_parser("label", help="CSV 回写标注")
+    p.add_argument("csv")
+    p.add_argument("--by", default="manual")
+    p.set_defaults(func=cmd_label)
+
+    args = ap.parse_args()
+    if args.cmd == "init" or not os.path.exists(args.db):
+        os.makedirs(os.path.dirname(os.path.abspath(args.db)), exist_ok=True)
+        con = connect(args.db)
+        con.executescript(SCHEMA)
+        con.commit()
+        con.close()
+
+    if args.cmd == "import":
+        a1 = argparse.Namespace(db=args.db, src=args.src, recursive=args.recursive)
+        n = cmd_scan(a1)
+        a2 = argparse.Namespace(db=args.db, jobs=args.jobs, conf=args.conf,
+                                imgsz=args.imgsz, model=args.model, limit=0, retry=False)
+        cmd_process(a2)
+        cmd_group(argparse.Namespace(db=args.db, gap=3.0, rebuild=False))
+        cmd_score(argparse.Namespace(db=args.db))
+        cmd_stats(argparse.Namespace(db=args.db))
+        return
+
+    args.func(args)
+
+
+if __name__ == "__main__":
+    from multiprocessing import freeze_support
+    freeze_support()
+    main()

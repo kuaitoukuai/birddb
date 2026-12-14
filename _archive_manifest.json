@@ -1,0 +1,81 @@
+{
+ "archive_version": "1.5.1",
+ "date": "2026-12-11",
+ "files": [
+  {
+   "file": "birddb.py",
+   "sha256_16": "7250174cb1f18a88",
+   "bytes": 55112
+  },
+  {
+   "file": "viewer.py",
+   "sha256_16": "e5d852980174e9a7",
+   "bytes": 18536
+  },
+  {
+   "file": "species.py",
+   "sha256_16": "5261ae2f50d764b8",
+   "bytes": 9632
+  },
+  {
+   "file": "_version.py",
+   "sha256_16": "02a2e654ba8a777d",
+   "bytes": 1328
+  },
+  {
+   "file": "tools_bridge.py",
+   "sha256_16": "a7387c7966cd0ac1",
+   "bytes": 9512
+  },
+  {
+   "file": "tool_firefly373.py",
+   "sha256_16": "81c2a5477b58952f",
+   "bytes": 5835
+  },
+  {
+   "file": "tool_synthet_eye.py",
+   "sha256_16": "8b704a859d9ca434",
+   "bytes": 6848
+  },
+  {
+   "file": "tool_gui_import.py",
+   "sha256_16": "ae56fd77b9c7ecf7",
+   "bytes": 5514
+  },
+  {
+   "file": "make_xlsx.py",
+   "sha256_16": "6b44dd6ecd860501",
+   "bytes": 9374
+  },
+  {
+   "file": "make_tool_report.py",
+   "sha256_16": "ce9868e787ef50f7",
+   "bytes": 8543
+  },
+  {
+   "file": "species_exposure.py",
+   "sha256_16": "faf7969895cba3fb",
+   "bytes": 8356
+  },
+  {
+   "file": "鸟片库.db",
+   "sha256_16": "344af84991c29600",
+   "bytes": 4521984
+  },
+  {
+   "file": "CHANGELOG.md",
+   "sha256_16": "5404894f7a736d0b",
+   "bytes": 18002
+  },
+  {
+   "file": "README.md",
+   "sha256_16": "bedb0b89fbf10101",
+   "bytes": 20971
+  },
+  {
+   "file": "归档交接_20261211.md",
+   "sha256_16": "39c4fb8b0245dd42",
+   "bytes": 15272
+  }
+ ]
+}

@@ -1,0 +1,56 @@
+# ===== 鸟片库 版本管理忽略清单 =====
+# 设计原则：只纳入「代码 + 文档 + 小配置」，绝不纳入照片与模型权重。
+# 这个仓库要能 clone 到任何机器后跑起来，但不需要带着 2.8 GB 素材。
+
+# ---------- 照片与派生素材（体积大、可重新生成）----------
+_thumbs/
+_kf_out/
+_sp/
+精华_20261211/
+精华_Z盘_20261211/
+精华_*/
+鸟片精华*/
+鸟片甄选*/
+鸟片精修*/
+output_v*/
+
+# ---------- 数据库（含隐私与体积，单独备份，不进 git）----------
+*.db
+*.db-wal
+*.db-shm
+*.db.bak_*
+*.csv
+*.xlsx
+*.xls
+*.json
+!_archive_manifest.json
+_labels_backup_*.json
+
+# ---------- 外部模型权重（GB 级，按 README 说明单独下载）----------
+_external/
+models/
+
+# ---------- 运行期产物 ----------
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# ---------- 临时/调试文件 ----------
+*.bak_*
+*.bak-*
+_show_detail.png
+_show_grid.png
+_verify_grid.png
+_verify_lb.png
+_verify_tools_lb.png
+_show_detail.miora
+*.tmp
+~$*
+
+# ---------- 编辑器/系统 ----------
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

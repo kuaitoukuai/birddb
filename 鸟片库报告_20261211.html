@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>鸟片库 · Z 盘全量入库与物种标注 2026-12-11</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --card:#fff; --ink:#1a1d23; --sub:#5c6470; --line:#e3e6ea;
+    --blue:#2f5597; --blue-l:#eaf0fa; --green:#1f7a4d; --green-l:#e6f4ec;
+    --amber:#a86b00; --amber-l:#fdf3e0; --red:#b3261e; --red-l:#fceceb;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--ink);
+    font:15px/1.7 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+    padding:32px 20px 60px}
+  .wrap{max-width:1080px;margin:0 auto}
+  header{margin-bottom:26px}
+  h1{font-size:26px;font-weight:700;letter-spacing:-.3px}
+  .meta{color:var(--sub);font-size:13px;margin-top:6px}
+  .lead{background:var(--blue);color:#fff;border-radius:10px;padding:18px 22px;margin:18px 0 24px;font-size:15.5px}
+  .lead b{color:#fff}
+  h2{font-size:17px;font-weight:650;margin:30px 0 12px;padding-left:10px;border-left:3px solid var(--blue)}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:8px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .card .n{font-size:25px;font-weight:700;color:var(--blue);line-height:1.2}
+  .card .n small{font-size:13px;font-weight:500;color:var(--sub);margin-left:3px}
+  .card .k{font-size:12.5px;color:var(--sub);margin-top:4px}
+  table{width:100%;border-collapse:collapse;background:var(--card);border-radius:10px;
+    overflow:hidden;font-size:13.5px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+  th{background:var(--blue);color:#fff;font-weight:600;padding:9px 12px;text-align:left;font-size:13px}
+  td{padding:8px 12px;border-top:1px solid var(--line)}
+  tr:nth-child(even) td{background:#fafbfc}
+  td.num{text-align:right;font-variant-numeric:tabular-nums}
+  .tag{display:inline-block;padding:1px 7px;border-radius:4px;font-size:12px;font-weight:600}
+  .t-hi{background:var(--green-l);color:var(--green)}
+  .t-mid{background:var(--amber-l);color:var(--amber)}
+  .t-low{background:var(--red-l);color:var(--red)}
+  .box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 20px;margin:10px 0}
+  .box.warn{background:var(--amber-l);border-color:#f0d9a8}
+  .box.bad{background:var(--red-l);border-color:#f3c9c6}
+  .box.good{background:var(--green-l);border-color:#bfe0cd}
+  .box h3{font-size:14.5px;margin-bottom:8px}
+  ul,ol{margin:6px 0 6px 22px}
+  li{margin:4px 0}
+  code{background:#eef1f5;padding:1px 6px;border-radius:4px;font:13px/1.5 Consolas,monospace}
+  pre{background:#1e2430;color:#d6dde8;padding:14px 16px;border-radius:8px;overflow-x:auto;
+    font:12.5px/1.7 Consolas,monospace;margin:10px 0}
+  pre .c{color:#6b7a8f}
+  footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--line);color:var(--sub);font-size:12.5px}
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:720px){.split{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>鸟片库 · Z 盘全量入库与物种标注</h1>
+  <div class="meta">生成日期 2026-12-11 ｜ 数据源 <code>Z:\罗-97.3 GB\照片\DCIM</code> ｜ 库文件 <code>鸟片库.db</code>（单文件 SQLite）</div>
+</header>
+
+<div class="lead">
+  Z 盘这批照片是之前 I 盘那批的迁移副本，<b>3000 张全部对上库内原有记录</b>——所以没有重跑检测，直接复用已有的检测框、对焦评分和人工标注，只补做了物种识别。<b>2869 张有鸟，剔除 163 张误检后剩 2712 张真鸟，39 个物种</b>，其中白鹭、黑水鸡、普通翠鸟、池鹭四种占了一半以上。精华 268 张已导出。
+</div>
+
+<h2>一、你交代的三件事</h2>
+<table>
+  <tr><th style="width:30%">要求</th><th style="width:26%">结果</th><th>说明</th></tr>
+  <tr>
+    <td>① 全部照片名称、大小入库</td>
+    <td><b>3092 张</b>全部在库</td>
+    <td>3000 张恢复原记录（路径改指 Z 盘），92 张与 I 盘重复共用一条记录，11 张是相机固件图标已跳过</td>
+  </tr>
+  <tr>
+    <td>② 标记哪些是鸟</td>
+    <td><b>2869 张</b>（占 92.8%）</td>
+    <td>沿用原 YOLO11n 检测结果，未重跑；检出率这么高是因为这批本身就是挑着鸟拍的</td>
+  </tr>
+  <tr>
+    <td>③ 物种名 + 置信度 + 对焦评分 + 总打分</td>
+    <td><b>2869 张全有</b></td>
+    <td>物种用 CLIP 识别 + 254 组逐组目视校正；对焦评分与总打分沿用原算法</td>
+  </tr>
+</table>
+
+<h2>二、关键数字</h2>
+<div class="cards">
+  <div class="card"><div class="n">4579<small>张</small></div><div class="k">库内在线照片</div></div>
+  <div class="card"><div class="n">2869<small>张</small></div><div class="k">有鸟（92.8%）</div></div>
+  <div class="card"><div class="n">2712<small>张</small></div><div class="k">剔除误检后真鸟</div></div>
+  <div class="card"><div class="n">254<small>组</small></div><div class="k">连拍组</div></div>
+  <div class="card"><div class="n">39<small>种</small></div><div class="k">识别出的物种</div></div>
+  <div class="card"><div class="n">268<small>张</small></div><div class="k">精华（约 10%）</div></div>
+</div>
+
+<h2>三、物种分布（按张数，已剔除误检）</h2>
+<table>
+  <tr><th>物种</th><th class="num">张数</th><th class="num">组数</th><th class="num">CLIP 均信</th><th class="num">均总分</th><th>可信度</th></tr>
+  <tr><td>白鹭（小白鹭）</td><td class="num">508</td><td class="num">46</td><td class="num">0.66</td><td class="num">50.2</td><td><span class="tag t-hi">高</span></td></tr>
+  <tr><td>黑水鸡</td><td class="num">375</td><td class="num">33</td><td class="num">0.68</td><td class="num">47.1</td><td><span class="tag t-hi">高</span></td></tr>
+  <tr><td>池鹭</td><td class="num">270</td><td class="num">19</td><td class="num">0.53</td><td class="num">61.4</td><td><span class="tag t-mid">中</span></td></tr>
+  <tr><td>普通翠鸟</td><td class="num">258</td><td class="num">27</td><td class="num">0.67</td><td class="num">46.2</td><td><span class="tag t-hi">高</span></td></tr>
+  <tr><td>红耳鹎</td><td class="num">203</td><td class="num">14</td><td class="num">0.54</td><td class="num">69.5</td><td><span class="tag t-mid">中</span></td></tr>
+  <tr><td>扇尾沙锥</td><td class="num">155</td><td class="num">16</td><td class="num">0.27</td><td class="num">39.8</td><td><span class="tag t-low">低</span></td></tr>
+  <tr><td>小鸊鷉</td><td class="num">133</td><td class="num">17</td><td class="num">0.87</td><td class="num">47.9</td><td><span class="tag t-hi">高</span></td></tr>
+  <tr><td>白鹡鸰</td><td class="num">105</td><td class="num">4</td><td class="num">0.81</td><td class="num">47.8</td><td><span class="tag t-hi">高</span></td></tr>
+  <tr><td>暗绿绣眼鸟</td><td class="num">90</td><td class="num">26</td><td class="num">0.61</td><td class="num">56.3</td><td><span class="tag t-hi">高</span></td></tr>
+  <tr><td>白头鹎</td><td class="num">76</td><td class="num">8</td><td class="num">0.38</td><td class="num">57.4</td><td><span class="tag t-low">低</span></td></tr>
+  <tr><td>夜鹭</td><td class="num">71</td><td class="num">6</td><td class="num">0.53</td><td class="num">56.4</td><td><span class="tag t-mid">中</span></td></tr>
+  <tr><td>纯色山鹪莺</td><td class="num">58</td><td class="num">8</td><td class="num">0.28</td><td class="num">53.2</td><td><span class="tag t-low">低</span></td></tr>
+  <tr><td>黄苇鳽</td><td class="num">53</td><td class="num">4</td><td class="num">0.40</td><td class="num">57.5</td><td><span class="tag t-mid">中</span></td></tr>
+  <tr><td>北红尾鸲</td><td class="num">48</td><td class="num">6</td><td class="num">0.35</td><td class="num">57.4</td><td><span class="tag t-low">低</span></td></tr>
+  <tr><td>其余 25 种</td><td class="num">309</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td>见 Excel</td></tr>
+</table>
+
+<div class="box warn" style="margin-top:14px">
+  <h3>物种可信度怎么读</h3>
+  <ul>
+    <li><b>高（≥0.6）</b>：CLIP 判对且目视核对一致，可以直接用。</li>
+    <li><b>中（0.4–0.6）</b>：大方向对（比如都是鹭），具体到种可能混（白鹭 / 中白鹭 / 大白鹭）。</li>
+    <li><b>低（&lt;0.4）</b>：<b>只当线索，别当结论</b>。这批里"扇尾沙锥 156 张"就是典型——目视核对后发现里面混了不少枯荷叶误检，真正的沙锥只占一部分。</li>
+  </ul>
+</div>
+
+<h2>四、做了什么校正</h2>
+<div class="split">
+  <div class="box good">
+    <h3>✓ 系统性改正</h3>
+    <p><b>中白鹭 → 白鹭（526 张）</b><br>
+    目视特征：白身、黑腿、<b>黄脚</b>——这是小白鹭。中白鹭脚是黑的。CLIP 在这两个种上系统性偏了。</p>
+  </div>
+  <div class="box bad">
+    <h3>✗ 剔除误检（163 张）</h3>
+    <p>逐组看 4 帧确认不是鸟：枯荷叶、绿色果荚、树枝剪影、水面圆形物、芦苇穗、草地。共 18 组。</p>
+  </div>
+</div>
+<div class="box">
+  <h3>另外两类单独标了，没混进精华</h3>
+  <ul>
+    <li><b>鸭雏（28 张）</b>——黄色小鸭，不是野鸟，标成「鸭雏(疑似家鸭)」，导出时排除。</li>
+    <li><b>存疑 54 张</b>——荷叶上确实站着翠鸟，但检测框偏到了荷叶上。图能用，物种名不可信，标 <code>unsure</code>。</li>
+  </ul>
+</div>
+
+<h2>五、精华 268 张</h2>
+<table>
+  <tr><th>项目</th><th>数值</th></tr>
+  <tr><td>数量</td><td><b>268 张</b>（占真鸟 9.9%）</td></tr>
+  <tr><td>总分区间</td><td>67.0 – 95.1，中位 <b>78.1</b></td></tr>
+  <tr><td>鸟框长边中位</td><td><b>1086 px</b>（占 5760 宽约 19%）</td></tr>
+  <tr><td>拍摄日期分布</td><td>12-10 有 93 张、12-11 有 99 张、12-08 有 70 张、12-09 仅 6 张</td></tr>
+  <tr><td>全幅合计</td><td>1.05 GB</td></tr>
+</table>
+<p style="margin-top:10px;color:var(--sub);font-size:13.5px">
+  物种构成：白鹭 46、池鹭 39、黑水鸡 36、红耳鹎 32、暗绿绣眼 26、小鸊鷉 18、白头鹎 16、鹊鸲 13、普通翠鸟 12、白鹡鸰 8，其余 32 张。<br>
+  命名 <code>001_G094_9L5A2327_红耳鹎.jpg</code>：排名_连拍组_原始文件名_物种。全幅是 5760×3840 原图转 JPG q95，裁切是鸟体外扩 12% 的 100% 像素裁切（不放大不插值）。
+</p>
+
+<h2>六、曝光参数（新增）</h2>
+<p style="color:var(--sub);font-size:13.5px;margin-bottom:10px">
+  从 EXIF 回填了 7 个新字段：快门、快门秒数、曝光补偿、测光模式、白平衡、曝光模式、机身序列号。
+  连同原有的 ISO / 光圈 / 焦距 / 镜头，全部 4630 条记录可在库里直接查、在标注台详情栏直接看。
+</p>
+
+<div class="cards" style="margin-bottom:14px">
+  <div class="card"><div class="n">100<small>%</small></div><div class="k">ISO / 快门覆盖率</div></div>
+  <div class="card"><div class="n">1/1250<small></small></div><div class="k">最常见快门（2356 张）</div></div>
+  <div class="card"><div class="n">ISO 1000<small></small></div><div class="k">最常见感光度（439 张）</div></div>
+  <div class="card"><div class="n">2<small>%</small></div><div class="k">有光圈/焦距信息</div></div>
+</div>
+
+<div class="box warn">
+  <h3>先说清楚一件事：为什么 98% 的照片没有光圈和焦距</h3>
+  <p>Z 盘那 4538 张是<b>望远镜直焦</b>拍摄，镜筒没有电子触点，机身读不到镜头，
+  于是把 FNumber 和 FocalLength 都记成 <code>0</code>，LensModel 为空。这不是读 EXIF 失败，
+  是源头就没有。只有 I 盘 46 组用 EF70-200mm f/4L IS II USM 拍的才有完整镜头信息。
+  库里已把 0 统一转成 NULL，避免统计时把 0 当成真实光圈去平均。</p>
+</div>
+
+<h3 style="font-size:14.5px;margin:18px 0 8px">按 ISO 分档（全部真鸟 2712 张）</h3>
+<table>
+  <tr><th>ISO 档</th><th class="num">张数</th><th class="num">占比</th><th class="num">均总分</th><th class="num">均对焦分</th><th class="num">均画面占比</th></tr>
+  <tr><td>≤400</td><td class="num">83</td><td class="num">3.1%</td><td class="num">46.6</td><td class="num">2.81</td><td class="num">2.16%</td></tr>
+  <tr><td>401–800</td><td class="num">623</td><td class="num">23.0%</td><td class="num">45.4</td><td class="num">2.68</td><td class="num">1.76%</td></tr>
+  <tr><td>801–1600</td><td class="num">835</td><td class="num">30.8%</td><td class="num">51.7</td><td class="num">3.24</td><td class="num">1.87%</td></tr>
+  <tr><td>1601–3200</td><td class="num">617</td><td class="num">22.8%</td><td class="num">54.9</td><td class="num">3.92</td><td class="num">2.88%</td></tr>
+  <tr><td>3201–6400</td><td class="num">378</td><td class="num">13.9%</td><td class="num">57.2</td><td class="num">3.95</td><td class="num">3.40%</td></tr>
+  <tr><td>&gt;6400</td><td class="num">176</td><td class="num">6.5%</td><td class="num">62.2</td><td class="num">4.52</td><td class="num">5.50%</td></tr>
+</table>
+
+<div class="box bad">
+  <h3>这张表不能直接读成「ISO 越高画质越好」</h3>
+  <p>表面看 ISO&gt;6400 的均分（62.2）比 ISO≤400（46.6）高出一大截。但看最后一列——
+  高 ISO 组的<b>画面占比也高 2.5 倍</b>。真正的原因是：光线差的时候你才会推 ISO，而光线差、鸟又近的时候才敢推，
+  所以「高 ISO」在这批数据里其实是「鸟离得近」的代理变量。总分含占比因子，于是被带偏了。</p>
+</div>
+
+<h3 style="font-size:14.5px;margin:18px 0 8px">控制画面占比 2%–6% 之后，混杂就消失了</h3>
+<table>
+  <tr><th>ISO 档</th><th class="num">张数</th><th class="num">均总分</th><th class="num">均对焦分</th></tr>
+  <tr><td>≤400</td><td class="num">32</td><td class="num">62.5</td><td class="num">3.72</td></tr>
+  <tr><td>401–800</td><td class="num">82</td><td class="num">60.4</td><td class="num">4.26</td></tr>
+  <tr><td>801–1600</td><td class="num">149</td><td class="num">65.0</td><td class="num">4.42</td></tr>
+  <tr><td>1601–3200</td><td class="num">168</td><td class="num">58.3</td><td class="num">4.49</td></tr>
+  <tr><td>3201–6400</td><td class="num">106</td><td class="num">63.6</td><td class="num">4.99</td></tr>
+  <tr><td>&gt;6400</td><td class="num">77</td><td class="num">62.8</td><td class="num">4.54</td></tr>
+</table>
+<p style="margin-top:10px">
+  <b>结论：ISO 从 400 推到 12800，对焦评分没有可测的下降</b>（58.3–65.0 之间无单调趋势）。
+  原因很实在——望远镜架在脚架上、机身不动，高感的噪点没有压垮锐度评分。
+  <b>实操含义：光线不够时大胆推 ISO，别为了低感把快门降到 1/500 以下。</b>
+</p>
+
+<h3 style="font-size:14.5px;margin:18px 0 8px">快门：1/1000 以上确实更稳</h3>
+<table>
+  <tr><th>快门档</th><th class="num">张数</th><th class="num">均总分</th><th class="num">均对焦分</th></tr>
+  <tr><td>1/1000–1/2000</td><td class="num">290</td><td class="num">62.3</td><td class="num">4.68</td></tr>
+  <tr><td>1/500–1/1000</td><td class="num">239</td><td class="num">60.7</td><td class="num">4.28</td></tr>
+  <tr><td>1/250–1/500</td><td class="num">67</td><td class="num">63.7</td><td class="num">4.19</td></tr>
+  <tr><td>1/125–1/250</td><td class="num">18</td><td class="num">64.6</td><td class="num">5.35</td></tr>
+</table>
+<p style="margin-top:10px;color:var(--sub);font-size:13.5px">
+  1/1000–1/2000 是对焦分最高的一档（4.68），1/500–1/1000 略降到 4.28。
+  1/125–1/250 只有 18 张、且都是鸟站着不动才敢用，样本太少，<b>那个 5.35 不能当结论</b>。
+  全库没有一张快门慢于 1/125——说明你的拍摄习惯已经卡在安全区。
+</p>
+
+<h3 style="font-size:14.5px;margin:18px 0 8px">拍摄设置的一致性</h3>
+<table>
+  <tr><th>项目</th><th>取值</th><th class="num">张数</th><th class="num">占比</th></tr>
+  <tr><td>曝光模式</td><td>Manual</td><td class="num">2712</td><td class="num">100%</td></tr>
+  <tr><td>白平衡</td><td>Manual</td><td class="num">2712</td><td class="num">100%</td></tr>
+  <tr><td rowspan="3">测光模式</td><td>Spot 点测光</td><td class="num">2514</td><td class="num">92.7%</td></tr>
+  <tr><td>Pattern 评价测光</td><td class="num">197</td><td class="num">7.3%</td></tr>
+  <tr><td>CenterWeightedAverage 中央重点</td><td class="num">1</td><td class="num">0.04%</td></tr>
+</table>
+<p style="margin-top:10px;color:var(--sub);font-size:13.5px">
+  全手动 + 手动白平衡 + 92.7% 点测光——设置高度一致，这也是为什么 2712 张的曝光极少翻车
+  （过曝率最高一档 0.08%，欠曝率最高 0.06%）。点测光配望远镜直焦是对的：鸟小、背景亮，评价测光会被背景骗。
+</p>
+
+<h2>七、数据库怎么用</h2>
+<pre><span class="c"># 环境</span>
+PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
+cd "C:/Users/admin/Desktop/望远镜2026.10.10/鸟片库"
+
+<span class="c"># 新照片入库（扫描→检测→分组→评分一条龙）</span>
+PYTHONIOENCODING=utf-8 "$PY" birddb.py import "D:/新照片" --jobs 6
+
+<span class="c"># 照片搬了位置（换盘/改名/迁移）→ 按文件名+大小重新指路，不重算</span>
+PYTHONIOENCODING=utf-8 "$PY" birddb.py relocate "Z:/新路径"
+
+<span class="c"># 回填/刷新 EXIF（快门 ISO 光圈 焦距 EV 测光 白平衡 镜头）——只读文件头，4630 张约 100 秒</span>
+PYTHONIOENCODING=utf-8 "$PY" birddb.py exif --force --jobs 12
+
+<span class="c"># 物种识别（b32 快 5.6 分钟 / l14 准 68 分钟）</span>
+PYTHONIOENCODING=utf-8 "$PY" species.py --model b32
+
+<span class="c"># 导出精华</span>
+PYTHONIOENCODING=utf-8 "$PY" birddb.py export --out "./精华_20261220" --ratio 0.10 --exclude "鸭雏(疑似家鸭)"
+
+<span class="c"># 直接查库</span>
+PYTHONIOENCODING=utf-8 "$PY" birddb.py sql "select species_final,count(*) from photos where online=1 and status='bird' group by 1 order by 2 desc"</pre>
+
+<div class="box">
+  <h3>四条常用查询</h3>
+<pre style="margin:6px 0"><span class="c">-- 某物种里分数最高的 20 张</span>
+SELECT name, score, q_focus, species_p FROM photos
+WHERE online=1 AND status='bird' AND species_final='普通翠鸟'
+ORDER BY score DESC LIMIT 20;
+
+<span class="c">-- 找和某张同组的所有帧（连拍里挑更好的）</span>
+SELECT name, score FROM photos
+WHERE group_id=(SELECT group_id FROM photos WHERE name='9L5A0576.CR2')
+ORDER BY score DESC;
+
+<span class="c">-- 按拍摄日统计</span>
+SELECT substr(shot_at,1,10) d, COUNT(*) FROM photos
+WHERE online=1 AND status='bird' GROUP BY d;
+
+<span class="c">-- 待人工确认的低可信帧</span>
+SELECT name, species_final, species_p FROM photos
+WHERE online=1 AND status='bird' AND species_p &lt; 0.4
+ORDER BY species_p LIMIT 50;
+
+<span class="c">-- 曝光参数：控制画面占比后比较 ISO 对锐度的影响</span>
+SELECT CASE WHEN iso&lt;=800 THEN 'a ≤800'
+            WHEN iso&lt;=3200 THEN 'b 801-3200'
+            ELSE 'c &gt;3200' END iso_band,
+       COUNT(*) n, ROUND(AVG(score),1) 均分, ROUND(AVG(q_focus),2) 均对焦
+FROM photos
+WHERE online=1 AND status='bird' AND box_frac BETWEEN 0.02 AND 0.06
+GROUP BY iso_band;
+
+<span class="c">-- 曝光参数：挑 1/1000 以上且 ISO 不超过 3200 的帧（安全区）</span>
+SELECT name, shutter, iso, score FROM photos
+WHERE online=1 AND status='bird' AND shutter_s &lt;= 0.001 AND iso &lt;= 3200
+ORDER BY score DESC LIMIT 30;</pre>
+</div>
+
+<h2>八、得说清楚的限制</h2>
+<div class="box bad">
+  <h3>1. 物种名是机器初判 + 人工校正，不是鉴定结论</h3>
+  <p>CLIP 认鸟的天花板就在这儿：同一个连拍组里会给出绿鹭、夜鹭、中白鹭三种答案。我做了组内投票（254 组里 235 组统一）+ 逐组目视校正，但<b>低可信度那批（置信 &lt;0.4，约 700 张）仍需你自己过一遍</b>。要准确的物种清单，建议挑出精华 268 张，用标注台逐张确认——那比全量核对省 90% 的时间。</p>
+</div>
+<div class="box bad">
+  <h3>2. 误检靠人眼，算法挡不住</h3>
+  <p>枯荷叶的置信度能到 0.9+，换 YOLO11x 更自信，CLIP 也判成鸟（p=0.989）。这次是靠<b>逐组看 4 帧</b>才揪出 18 组误检——单看一张代表图会误判，反过来也会把真鸟当误检（G059/G081/G084 都差点被错删）。</p>
+</div>
+<div class="box warn">
+  <h3>3. 92 张在 I 盘和 Z 盘各有一份</h3>
+  <p>库里记录指向 I 盘（本地盘读得快），Z 盘那份算备份。如果哪天把 I 盘清空，跑一次 <code>relocate "Z:/罗-97.3 GB/照片"</code> 就会自动切到 Z 盘，标注和评分都不丢。</p>
+</div>
+<div class="box warn">
+  <h3>4. 还有 51 张彻底找不到了</h3>
+  <p>I 盘 12-11 那批里有 51 张被删了，Z 盘也没有。记录保留为 <code>online=0</code>，不影响其他数据。</p>
+</div>
+
+<h2>九、建议下一步</h2>
+<ol>
+  <li><b>过一遍精华 268 张的物种</b>——标注台已开在 127.0.0.1:8765，键盘 P/X/U 标注，几十秒一百张。</li>
+  <li><b>低可信那 700 张</b>如果不想全看，至少把「扇尾沙锥 156 张」核一遍，那里误检最集中。</li>
+  <li><b>以后插卡直接一条命令</b>：<code>birddb.py import "盘符:/DCIM"</code>，5 分钟内出物种和评分。</li>
+</ol>
+
+<footer>
+  鸟片库 · 单文件 SQLite（<code>鸟片库.db</code>）｜ 表：photos / detections / groups / labels / imports ｜
+  照片 4630 条记录（在线 4579）｜ 生成于 2026-12-11
+</footer>
+
+</div>
+</body>
+</html>

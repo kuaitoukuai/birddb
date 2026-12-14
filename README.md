@@ -1,0 +1,562 @@
+# 鸟片库 —— 摄影素材数据库
+
+> **🗂 接手 AI 请先看 [`归档交接_20261211.md`](归档交接_20261211.md)（v1.5.1 归档，含完整上下文与启动包）**
+> 版本历史见 [`CHANGELOG.md`](CHANGELOG.md)；文件校验见 `_archive_manifest.json`
+
+把「选鸟片」从一次性脚本变成**可累积的资产**：每张照片只分析一次，之后所有筛选、导出、统计都走数据库。
+
+- 单文件 SQLite：`鸟片库.db`（当前 **4630 条记录 / 在线 4579 / 4.3 MB**，不含图）
+- 一条命令导入一整张卡，**已处理过的自动跳过**（3143 张重扫 2.5 秒）
+- 人工决策（入选/剔除/物种）写进库，导出可 1:1 还原
+
+---
+
+## 快速开始
+
+```bash
+cd "C:/Users/admin/Desktop/望远镜2026.10.10/鸟片库"
+PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
+
+# 导入一张新卡（扫描 → 检测 → 分组 → 评分，一条龙）
+PYTHONIOENCODING=utf-8 "$PY" birddb.py import "I:/DCIM/102EOS5D" --jobs 8
+
+# 导入整棵目录树（含子目录）
+PYTHONIOENCODING=utf-8 "$PY" birddb.py import "D:/照片/2026-12" --recursive --jobs 8
+
+# 看统计
+PYTHONIOENCODING=utf-8 "$PY" birddb.py stats
+
+# 导出前 10% 精华
+PYTHONIOENCODING=utf-8 "$PY" birddb.py export --out "./精华_20261215" --ratio 0.10
+
+# 打开标注台（浏览器）
+PYTHONIOENCODING=utf-8 "$PY" viewer.py
+```
+
+Windows 下建议存成 `bird.bat`：
+
+```bat
+@echo off
+set PYTHONIOENCODING=utf-8
+set PY=C:\Users\admin\.workbuddy\binaries\python\envs\default\Scripts\python.exe
+"%PY%" "%~dp0birddb.py" %*
+```
+
+---
+
+## 命令一览
+
+| 命令 | 作用 | 耗时（参考） |
+|---|---|---|
+| `init` | 建库 | <1s |
+| `scan <目录>` | 只扫描登记（不检测） | **1579 个文件 0.8s** |
+| `process` | 检测 + 质量（只跑 pending） | 0.26s/张 × 8 进程 |
+| `import <目录>` | scan + process + group + score + stats | 同上 |
+| `verify` | 核对源文件是否还在（换卡/搬移后跑） | 4630 条 2.2s |
+| `relocate <新根目录>` | **照片搬移后重新指路**（按文件名+大小匹配，检测/评分/标注全保留） | 3092 张 12s |
+| `exif` | **回填曝光参数**（快门/ISO/光圈/焦距/EV/测光/白平衡/镜头/机身SN），只读文件头不解码 | 4630 张 **100s** |
+| `group` | 连拍分组（**增量**，老组号不变） | 秒级 |
+| `score` | 重算综合评分 | 1s/千张 |
+| `stats` | 统计报表 | <1s |
+| `export --out X` | 导出精华（全幅 + 裁切 + 清单） | 117 张约 30s |
+| `sql "..."` | 直接查库 | — |
+| `label a.csv` | CSV 批量回写标注 | 秒级 |
+
+### 物种识别相关
+
+| 脚本 | 作用 | 耗时（参考） |
+|---|---|---|
+| `species.py --model b32` | CLIP 物种识别（快） | **2869 张 5.6 分钟**（8 张/秒） |
+| `species.py --model l14` | 同上，ViT-L/14-336（准但慢） | 1.44 秒/张 |
+| `group_vote.py` | 组内投票校正（同组必是同一只鸟） | 秒级 |
+| `corrections.py` | 人工核验结论回写（剔除/存疑/物种改正） | 秒级 |
+| `make_species_sheet.py` | 每组代表拼图（核对物种用） | 254 组 40s |
+| `batch_check.py` | 低置信组批量核验表 | 秒级 |
+| `check_suspect.py 12 34 56` | 指定组抽 4 帧放大 | 秒级 |
+
+## 阶段成本（决定执行顺序）
+
+| 阶段 | 做什么 | 单张成本 | 1579 张 | 10 万张 |
+|---|---|---|---|---|
+| **L0** | 扫描登记（名字/大小/时间） | 0.5 ms | **0.8 秒** | 50 秒 |
+| **L1** | YOLO 检测 + 锐度/曝光指标 | 0.26 秒 | **6.3 分钟** | 7.2 小时 |
+| **L2** | 连拍分组 + 综合评分 | ≈0 | 1 秒 | 1 分钟 |
+| **L3** | 人工核验（看图定取舍） | 2 秒 | 117×2s ≈ 4 分钟 | 1 万×2s = 5.6 小时 |
+
+**顺序不能反**：L0 比 L1 便宜 500 倍，却能让 100% 的照片立刻可查。所以永远先扫全量，再挑着检测。
+
+L1 是唯一瓶颈。三个提速手段：
+1. **跳过无用文件**：`resources/` 目录、<30KB 的缩略图、视频（`.mov` 不入库）
+2. **按目录分批跑**，不用等全盘 —— 每跑完一批就能用
+3. **进程数 = 核数**，6 核跑 8 进程会争抢（实测 3.9 张/秒）
+
+L3 只能人工，所以要把量压到最小：`export --ratio 0.10` 只出 10%，人只过这 10%。
+
+
+常用参数：
+
+```bash
+# 只处理 100 张试试水
+birddb.py process --limit 100
+
+# 重跑之前失败的
+birddb.py process --retry
+
+# 导出：每组最多 2 张，鸟框至少 600px
+birddb.py export --out ./精选 --ratio 0.08 --max-per-group 2 --min-box 600
+
+# 导出：完全按人工标注（1:1 还原历史决策）
+birddb.py export --out ./定稿 --use-labels
+
+# 换模型 / 放宽置信度
+birddb.py process --model "C:/.../yolo11x.pt" --conf 0.25 --imgsz 1536
+```
+
+---
+
+## 数据表
+
+```
+photos        每张照片一行（EXIF / 检测结果 / 质量指标 / 评分）
+detections    每个检测框一行（一张图多鸟时全保留）
+groups        连拍组（t0/t1/n）
+labels        人工标注（species / verdict / reason）
+imports       导入批次（可追溯每次导入多少张）
+```
+
+关键字段：
+
+| 字段 | 含义 |
+|---|---|
+| `status` | `pending` 待处理 / `bird` 有鸟 / `nobird` 无鸟 / `failed` 失败 |
+| `box` | 最优检测框 JSON `[x1,y1,x2,y2]`（原图坐标） |
+| `box_long` | 框长边像素，直接反映"鸟占多大" |
+| `q_focus` | 框内归一化锐度（ROI 缩到 512 长边的 Sobel p99.9 ÷ 标准差） |
+| `center_ratio` | 中心 50% 锐度 ÷ 全框锐度，用于识别"背景锐、鸟虚" |
+| `over` / `under` | 过曝 / 欠曝像素占比（%） |
+| `score` | 综合分 = 清晰 50% + 占比 25% + 置信 15% + 曝光 10% |
+| `group_id` | 连拍组号（≤3 秒间隔算同一组） |
+| `verdict` | `pick` 入选 / `reject` 剔除 / `unsure` 存疑 |
+| `online` | 1 源文件在 / 0 已失效（换卡、搬移、删除） |
+| `species_ai` | CLIP 原始识别结果（**不覆盖，留作追溯**） |
+| `species_p` | CLIP 置信度（softmax over 60 个候选种） |
+| `species_top3` | CLIP 前 3 候选 JSON |
+| `species_src` | CLIP 结果来源：`group` 组投票 / `group_weak` 低可信统一 / `frame` 单帧 |
+| `species_final` | **最终物种**（CLIP + 人工校正后的值，导出用这个） |
+| `species_final_src` | `clip` 未改 / `human_global` 全局改正 / `human_group` 组级改正 |
+
+### 曝光参数（EXIF）
+
+| 字段 | 含义 |
+|---|---|
+| `shutter` | 快门原样文本 `1/1250` |
+| `shutter_s` | 快门秒数 `0.0008`，**可排序可平均**（`ORDER BY shutter_s`、`AVG(shutter_s)`） |
+| `iso` | 感光度 |
+| `fnum` | 光圈 F 值；**望远镜直焦为 NULL**（机身记 0，已转空） |
+| `focal` | 焦距 mm；**望远镜直焦为 NULL** |
+| `ev` | 曝光补偿 |
+| `meter` | 测光模式 `Spot` / `Pattern` / `CenterWeightedAverage` |
+| `wb` | 白平衡 `Manual` / `Auto` |
+| `prog` | 曝光模式 `Manual` / `Aperture priority` |
+| `lens` | 镜头型号；望远镜直焦为空 |
+| `camera` | 机身型号 |
+| `body_sn` | 机身序列号（多机身时区分） |
+
+> ⚠️ **Z 盘 4538 张没有光圈和焦距，不是 bug**。望远镜直焦拍摄，镜筒无电子触点，机身读不到镜头，把 `FNumber` / `FocalLength` 都记成 `0`、`LensModel` 为空。库里已把 0 统一转 NULL，避免把 0 当真实光圈去平均。只有 I 盘 46 组 EF70-200 拍的才有完整镜头信息。
+
+> 💡 **高 ISO 不等于画质差（本库实测）**。全部真鸟按 ISO 分档，表面看 ISO&gt;6400 的均分（62.2）远高于 ISO≤400（46.6），但高 ISO 组的画面占比也高 2.5 倍——「高 ISO」其实是「鸟离得近」的代理变量。**控制画面占比 2%–6% 后，ISO 400→12800 对焦分在 58.3–65.0 之间无单调趋势**，说明脚架支撑下高感噪点没压垮锐度。实操：光线不够大胆推 ISO，别为低感把快门降到 1/500 以下。
+
+> ⚠️ **源文件会消失**。换卡、格式化、搬盘之后跑一次 `verify`，失效记录会标 `online=0` 但**标注和评分全部保留**。所有查询默认加 `WHERE online=1`。
+> 已导出的 JPG 成品是独立资产，不依赖源卡。
+
+> 💡 **照片只是换了位置，用 `relocate` 而不是重跑**。2026-12-11 实测：I 盘那批 3000 张迁到 Z 盘，`relocate` 按「文件名 + 大小」精确匹配，12 秒把 path 改指新位置，**检测框、对焦评分、连拍组号、人工标注一条不丢**，比重新跑检测省 20 分钟。
+> 若原位文件还在（重复副本），会跳过并提示，不产生重复记录。
+
+---
+
+## 常用查询
+
+```sql
+-- 每个拍摄日的有鸟数量
+select substr(shot_at,1,10) d, count(*) n from photos
+where status='bird' group by d order by d;
+
+-- 分数前 20（含物种和标注）
+select name, score, box_long, species, verdict from v_bird
+order by score desc limit 20;
+
+-- 每组最锐的那张
+select group_id, name, max(q_focus) q from photos
+where status='bird' group by group_id order by q desc limit 30;
+
+-- 鸟框够大但分数低的（可能是好构图被算法低估）
+select name, score, box_long, q_focus from photos
+where status='bird' and box_long>1500 and score<60 order by box_long desc;
+
+-- 被剔除的都是什么原因
+select reason, count(*) n from labels where verdict='reject' group by reason order by n desc;
+
+-- 物种统计（用最终物种，排除误检）
+select species_final sp, count(*) n, round(avg(species_p),3) p
+from photos where online=1 and status='bird'
+  and id not in (select photo_id from labels where verdict='reject')
+group by sp order by n desc;
+
+-- 低可信帧（需要人工确认）
+select name, species_final, round(species_p,3) p from photos
+where online=1 and status='bird' and species_p<0.4 order by p limit 50;
+
+-- 某个物种的照片
+select p.name, p.score from photos p join labels l on l.photo_id=p.id
+where l.species='池鹭' order by p.score desc;
+
+-- 曝光：安全区里的高分帧（快门够快 + ISO 不虚高）
+select name, shutter, iso, score from photos
+where online=1 and status='bird' and shutter_s<=0.001 and iso<=3200
+order by score desc limit 30;
+
+-- 曝光：控制画面占比后比较 ISO 档对锐度的影响（避免"鸟近"混杂）
+select case when iso<=800 then 'a ≤800'
+            when iso<=3200 then 'b 801-3200'
+            else 'c >3200' end iso_band,
+       count(*) n, round(avg(score),1) 均分, round(avg(q_focus),2) 均对焦
+from photos
+where online=1 and status='bird' and box_frac between 0.02 and 0.06
+group by iso_band;
+
+-- 曝光：快门分布
+select shutter, count(*) n from photos
+where online=1 and status='bird' group by shutter order by n desc;
+
+-- 哪些帧完全没曝光信息（源文件失效或 EXIF 读失败）
+select count(*) from photos where online=1 and shutter is null;
+```
+
+内置视图：
+- `v_bird` —— 有鸟照片 + 标注（最常用）
+- `v_pick` —— 按分数排序的可用照片（排除 reject 的逻辑在导出里做）
+
+---
+
+## 物种识别与质量分析（v2.0.0）
+
+### 现在用了哪些识别方法
+
+| 维度 | 方法 | 覆盖 | 实测准确率 |
+|---|---|---|---|
+| **物种（主）** | **AI 连拍组裁决**：同组多图一起送视觉大模型 + 3 次采样投票 | 全量 | **盲测 6/6** |
+| 物种 | BirdTrace FastViT-MA36，10480 类，加 eBird 中国 1412 种先验 | 全量 | 76.3% |
+| 物种 | BirdTrace×2 + firefly373×1 概率加权融合 | 全量 | 78.8% |
+| 物种（参考） | CLIP-b32 / CLIP-l14（60 个手写候选种） | 全量 | 48.1% |
+| 物种（参考） | firefly373（373 类中国鸟） | 全量 | 62.8% |
+| 物种（参考） | birder 开源框架（欧洲/以色列模型） | 全量 | **对中国鸟种 0%** |
+| **鸟眼** | CUB-200 ResNet50 关键点：左眼/右眼/喙 + 可见度 | 全量 | — |
+| **对焦（头部）** | 眼周圆域 Tenengrad，对数归一化 0-1000，含 ROI 尺寸补偿 | 全量 | — |
+| 对焦（整框） | `q_focus`（Sobel 99.9 分位 / 标准差）、`q_lap` | 全量 | — |
+| **动作** | EfficientNet-B3 飞版二分类 → 飞行 / 停歇 | 全量 | — |
+| 检测 | YOLO11n @1280，conf 0.30 | 全量 | — |
+
+### AI 额外判断（v2.0.0 新增，7 个维度）
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| `ai_age` | 成鸟 / 亚成鸟 / 幼鸟 / 雏鸟 | 亚成鸟常被误认成别的种，标出来便于复核 |
+| `ai_sex` | 雄 / 雌 / 不确定 | **只对雌雄异色种判**，同色种强制不确定 |
+| `ai_pose` | 侧面 / 正面 / 背面 / 飞行 / 觅食 / 理羽 / 鸣叫 / 静立 | 选片按姿态挑 |
+| `ai_habitat` | 芦苇丛 / 水面 / 树枝 / 草地 / 泥滩 / 荷叶 / 空中 | 生境归档 |
+| `ai_plumage` | 一句话羽色描述 | 供人工核对 |
+| `ai_behavior` | 一句话行为 | 如「仰头张嘴鸣唱」 |
+| `ai_quality` | 优 / 良 / 中 / 差 | **这张够不够用来认鸟**，可直接当废片过滤 |
+
+**关键：年龄/性别用同组多图判断**（默认 3 张），因为不同角度能看到不同特征；
+姿态/生境/行为/可辨识度是逐帧属性，只用本帧。
+
+### 准确率是怎么提上来的
+
+| 手段 | 效果 |
+|---|---|
+| **多图连拍裁决**（同组 5 张一起送 AI） | 盲测 AI 6/6 vs BirdTrace 2/6 |
+| **多次采样投票**（每组 3 次，按学名聚合） | 消除单次调用方差（G52 曾三次两答案） |
+| **地理先验**（只在中国 1412 种里取最大） | 55.8% → 75.6%，**+20 个百分点** |
+| **裁切取景**（真实背景填满方形，外扩 40%） | 黑边填充 53.2% → 真实背景 57.7% |
+| **按学名融合**（不用中文名投票） | 78.2% → 78.8%，白鹭不再被拆到池鹭 |
+
+### 开源项目调研结论
+
+| 项目 | 结论 |
+|---|---|
+| [birder](https://github.com/birder-project/birder) | 已接入（`species_birder.py`），但欧洲/以色列权重**对中国鸟种实测 0%**，仅作参考 |
+| [Firefly-ZJ/Bird-Classification](https://github.com/Firefly-ZJ/Bird-Classification) | **已在用**，即 firefly373（373 类中国鸟） |
+| [Tony-Liu217/Bird-Photo-AI-Sorter](https://github.com/Tony-Liu217/Bird-Photo-AI-Sorter) | 纯 ONNX 选片器，锐度算法思路可参考 |
+| [Tomas-Fitas-Santos/Bird_HKE](https://github.com/Tomas-Fitas-Santos/Bird_HKE) | 鸟头 4 关键点，与已有 CUB-200 重叠 |
+| [LeoFrizzy28/selecta-photo](https://github.com/LeoFrizzy28/selecta-photo) | 本地选片，无鸟种模型 |
+| [ncoevoet/facet](https://github.com/ncoevoet/facet) | 9 维打分选片，思路可参考 |
+
+> birder 权重托管在 HuggingFace（被墙），需用 `HF_ENDPOINT=https://hf-mirror.com` 拉取。
+> 已下载到 `_external/birder/`：`convnext_v2_tiny_eu-common.pt`(707类) / `davit_tiny_il-all.pt`(550类)。
+
+### 命令
+
+```bash
+PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
+cd "C:/Users/admin/Desktop/望远镜2026.10.10/鸟片库"
+
+# 1) AI 连拍组裁决（物种，约 4 秒/组）
+PYTHONIOENCODING=utf-8 "$PY" ai_arbitrate.py --jobs 8 --samples 3
+PYTHONIOENCODING=utf-8 "$PY" ai_arbitrate.py --scope disagree    # 只跑分歧组
+
+# 2) AI 额外判断（年龄/性别/姿态/生境/羽色/行为/可辨识度）
+PYTHONIOENCODING=utf-8 "$PY" ai_extra.py --jobs 8 --group-images 3
+PYTHONIOENCODING=utf-8 "$PY" ai_extra.py --group-images 1        # 单张模式（快但年龄性别差）
+
+# 3) 知识库沉淀
+PYTHONIOENCODING=utf-8 "$PY" knowledge_build.py --export-csv
+
+# 4) 传统模型（可选，用于交叉验证）
+PYTHONIOENCODING=utf-8 "$PY" species_bt.py
+PYTHONIOENCODING=utf-8 "$PY" species_373.py
+PYTHONIOENCODING=utf-8 "$PY" species_birder.py
+PYTHONIOENCODING=utf-8 "$PY" birdpose.py
+PYTHONIOENCODING=utf-8 "$PY" ensemble_species.py
+```
+
+**新批次完整流程**：`scan → process → group → score → species_bt → species_373 → ensemble_species → birdpose → ai_arbitrate → ai_extra → knowledge_build`
+
+---
+
+## 标注台 / 查看器（v2.4）
+
+```bash
+PYTHONIOENCODING=utf-8 "$PY" viewer.py --port 8765
+# 浏览器打开 http://127.0.0.1:8765
+```
+
+### 浏览与筛选
+
+- 网格浏览，缩略图自动裁到鸟身上；卡片显示**物种 + 置信度 + 角标**（融合/BT/373/b32/飞行/眼）
+- **三套背景**：顶栏 `🌙 暗 / ☀ 亮 / ◐ 灰`，选择自动记住
+  - 暗色适合长时间看片；亮色接近印刷效果；**中性灰**背景亮度居中，判断曝光和色调时不受干扰
+- 左侧筛选栏 **18 类条件**，改完立即生效：
+  - 状态、人工标注
+  - **日期区间** + 快捷（今天 / 近 3 天 / 近 7 天）
+  - **分数区间** + 快捷（≥80 / ≥60 / ≥40）
+  - **物种模型切换**（融合 / BirdTrace / firefly373 / CLIP-b32 / CLIP-l14 / 旧最终）→ 物种下拉随之变化
+  - 物种、**模型置信度区间**
+  - **模型覆盖**（BT+373 都有 / 有 BT / 有 373 / ≥2 模型）
+  - **模型一致性**（BT 与 373 一致·不一致 / BT 与 b32 一致·不一致 / 与旧最终不一致）
+  - **动作**（飞行 / 停歇）
+  - **鸟眼可见**（双眼 / 单眼 / 都不可见 / 至少一只）
+  - **头部锐度区间** + 快捷（≥300 / ≥200 / ≥100）
+  - **姿态数据**是否已跑
+  - 鸟框大小、ISO、快门（不慢于）、连拍组号、关键词、在线状态
+- 排序：分数 / 时间正逆 / 组号 / 鸟框 / 融合置信度 / BirdTrace 置信度 / 头部锐度 / ISO / 文件名
+- 「导出筛选结果」把当前条件一键导出 CSV（含六模型物种、动作、头部锐度、鸟眼可见度）
+
+### 大图与详情
+
+- 点开大图：**滚轮以鼠标为中心缩放**、拖拽平移、`＋/－`、适应窗口、`1:1`、居中、双击切换
+- 放大后自动换 2400px 高清图，低清先出不闪
+- **裁切 ↔ 全幅** 切换（`Space`），看细节判断虚实
+- 右侧详情面板：
+  - **物种六个来源并列**：人工标注 / 融合结论（带两模型一致性）/ BirdTrace（含中国先验 top3）/ firefly373 / CLIP-b32 / CLIP-l14 / 旧最终结论，各带 top3 候选与置信度条，互不覆盖
+  - **姿态动作区**：飞版概率条、头部锐度条（0-1000）、三处关键点可见度（左眼/右眼/喙）
+  - **photos 全字段**：EXIF（ISO/快门/光圈/焦距/曝光补偿/测光/白平衡/模式）、镜头机身、质量指标、鸟框、路径
+  - **detections**：全部检测框（置信 / 长边 / 占比 / 是否被过滤）
+  - **labels**：人工结论、物种、理由、标注人、时间
+  - **tool_measurements**：外部工具（firefly373 / synthet_eye / SuperPicky / birdpose）的质量、鸟眼、美学、对焦、飞版
+
+### 快捷键
+
+| 键 | 作用 |
+|---|---|
+| `←` `→` | 上一张 / 下一张（大图内翻图，网格内翻页） |
+| `P` / `X` / `U` | 入选 / 剔除 / 存疑（标完自动前进） |
+| `Space` | 裁切 ↔ 全幅 |
+| `+` `-` | 放大 / 缩小 |
+| `0` / `1` | 适应窗口 / 1:1 |
+| `Esc` | 关闭大图 |
+
+标注直接写 `labels` 表，`export --use-labels` 可以原样导出。
+
+### 物种显示优先级
+
+页面统一按这个顺序兜底，任一级有值都不会空白：
+
+```
+labels.species（人工逐张）
+  → species_ens（融合结论 · 最准）
+    → species_bt（BirdTrace + 中国先验）
+      → species_final（旧最终结论）
+        → species_ai（CLIP-b32）
+          → species_l14 / species_alt
+```
+
+所有模型的原始结论**永远各自独立存储、独立展示**，互不覆盖，方便比对谁更可信。
+
+> ⚠️ 新批次入库后如果页面物种空白，按顺序补跑：
+> `species_bt.py` → `birdpose.py` → `ensemble_species.py`。
+> 只补旧列的话跑 `backfill_final.py`（只补空值，不动人工结论）。
+
+---
+
+## 增量是怎么做到的
+
+`scan` 用 `(path, size, mtime)` 三元组判断：三者都没变就跳过，不读文件内容。
+
+- 同一张卡重复导入 → 0 处理，秒回
+- 改过名的文件 → 当新文件处理（路径变了）
+- 用 LR 改过色调再存回原路径 → size/mtime 变了，会重新检测
+
+`group` 是增量的：只给 `group_id IS NULL` 的帧分组，按时间找最近的同目录组并入，**已有组号永远不动**。需要全量重排时用 `group --rebuild`（组号会变，慎用）。
+
+---
+
+## 已知限制
+
+1. **只认 COCO 的 `bird` 类**。YOLO 认不出的稀有鸟会漏检，`conf` 阈值默认 0.30，宁可多检不错过。
+2. **误检压不住**。果实、荷叶、树桩、树枝常被判成鸟（置信度能到 0.9+）。换 YOLO11x 复检无效，CLIP 判"是不是鸟"也无效（实测荷叶 p=0.989）。**只能靠人眼**——这就是标注台存在的理由。
+3. **`over`/`under` 是迁移批次留空的**（2026-12-10 那批没单独存），新导入的照片会自动算。
+4. **物种靠 CLIP 投票，不可靠**。池鹭会被认成绿鹭/黄苇鳽，白头鹎会被认成红耳鹎，**白鹭会被系统性认成中白鹭**（2026-12-11 实测 526 张全偏）。
+   - 缓解手段：① 组内投票（同组 3 秒内必是同一只，254 组里 235 组能统一）；② 逐组目视校正；③ `species_p < 0.4` 的当线索不当结论。
+   - `species_ai` 保留 CLIP 原始值，`species_final` 是校正后的值，两者都留着可追溯。
+5. **检测框会偏到背景上**。荷叶上的翠鸟，框可能框住荷叶——CLIP 拿着荷叶去认鸟，必然错。这类只能靠人眼，或换更好的检测器。
+6. **JPG/PNG 用原图检测**，RAW 用内嵌 JPEG（5D3 是全尺寸 5760×3840）。内嵌图被相机降过噪的话，锐度指标会偏高。
+7. **缩略图缓存在 `_thumbs/`**，改过框或换图后需要删缓存（文件名带 mtime 哈希，一般自动失效）。
+
+---
+
+## 文件
+
+```
+鸟片库/
+├── birddb.py               主程序（建库/导入/分组/评分/导出/查询/relocate）
+├── viewer.py               查看器 v2.1（三主题 + 多模型筛选 + 详情 + 缩放，127.0.0.1:8765）
+├── species_bt.py           BirdTrace 10480类识别 + 中国地理先验（准确率 76.3%）
+├── birdpose.py             鸟眼关键点 + 头部锐度 + 飞版动作
+├── ensemble_species.py     多模型融合（78.2%）+ 自动准确率评估
+├── backfill_final.py       回填 species_final（新批次漏跑 corrections.py 时用）
+├── species.py              CLIP 物种识别（--model b32 快 / l14 准）
+├── group_vote.py           组内投票校正
+├── corrections.py          人工核验结论回写（剔除/存疑/物种改正）
+├── make_species_sheet.py   每组代表拼图（核物种）
+├── batch_check.py          低置信组批量核验表
+├── check_suspect.py        指定组抽 4 帧放大
+├── make_xlsx.py            生成 Excel 清单
+├── migrate_20261210.py     把 2026-12-10 那批结果迁进库（一次性，已跑过）
+├── 鸟片库.db               数据库（SQLite）
+├── 鸟片库清单_20261211.xlsx 五张表：精华/物种统计/全部鸟帧/剔除/存疑
+├── 鸟片库报告_20261211.html 本次全量入库与物种标注报告
+├── 精华_Z盘_20261211/      268 张精华（01_全幅 / 02_裁切 / 清单.csv）
+├── _sp/                    物种核验联系表
+└── _thumbs/                缩略图缓存（可删，会自动重建）
+```
+
+数据库备份：直接复制 `鸟片库.db` 即可（WAL 模式下先停 viewer 或执行 `PRAGMA wal_checkpoint`）。
+
+---
+
+## 外部工具测量（2026-12-11 新增）
+
+把 5 个开源鸟片工具的输出统一入库，**不覆盖** `q_focus` / `score` / `species_final` / `group_id` / 人工标注。
+
+### 表结构
+
+```
+tool_runs            每次工具运行（tool / version / started / n_images / note）
+tool_measurements    每工具每照片一条，完整原始输出在 raw(JSON)
+                     quality / quality_label / q_eye / q_eye_grade / eye_metrics / keypoints
+                     species / species_p / species_top3 / aesthetics / flight / af_point / over / under
+photos 新增汇总列     q_eye / q_eye_src / species_alt / species_alt_p / species_alt_src
+```
+
+### 实测状态
+
+| 工具 | 状态 | 已测 | 说明 |
+|---|---|---:|---|
+| `firefly373` | ✅ 已跑 | 214 | 373 类 ConvNeXt，鸟体裁切；p≥0.5 语义映射后一致率 **78.4%** |
+| `synthet_eye` | ✅ 已跑 | 166 | 6 点鸟眼 pose + 原生分辨率裁眼；与 q_focus 秩相关仅 **0.107**，组内 top1 只有 62% 重合 |
+| `plumelens` | ⏳ 待导出 | 0 | 桌面 GUI，需导出中文清单后导入 |
+| `superpicky` | ✅ 已跑 | 30 | 源码 CLI + 223MB 鸟种模型；头部锐度 vs q_focus 秩相关 **0.053** |
+| `kestrel` | ⏳ 待导出 | 0 | 桌面 GUI；无官方 CLI（源码版有 analyzer/cli.py） |
+
+### 复现命令
+
+```bash
+PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
+
+# 看当前状态
+PYTHONIOENCODING=utf-8 "$PY" tools_bridge.py summary
+
+# 373 类识别（权重已下到 _external/firefly373/model_v1base.pth）
+PYTHONIOENCODING=utf-8 "$PY" tool_firefly373.py --limit 300
+
+# 鸟眼局部锐度（权重已下到 _external/synthet_eye/eye_pose_v0.pt）
+PYTHONIOENCODING=utf-8 "$PY" tool_synthet_eye.py --limit 300
+
+# SuperPicky（源码 CLI，模型已下到 _external/SuperPicky-master/models/）
+cd _external/SuperPicky-master
+PYTHONIOENCODING=utf-8 "$PY" superpicky_cli.py process "绝对路径/照片目录" \
+  --skill-level intermediate --metadata-mode none --no-organize --jsonl > ../sp_run.jsonl
+cd ../..
+# 把 .superpicky/report.db 转成 JSONL 后导入（转换脚本见 CHANGELOG v1.5.1）
+PYTHONIOENCODING=utf-8 "$PY" tools_bridge.py run-start --tool superpicky --version 4.6.5RC11
+PYTHONIOENCODING=utf-8 "$PY" tool_gui_import.py import --tool superpicky _external/superpicky_real.jsonl --run-id <ID>
+
+# 纯 GUI 工具的导出模板（PlumeLens / Kestrel）
+PYTHONIOENCODING=utf-8 "$PY" tool_gui_import.py template --tool plumelens
+PYTHONIOENCODING=utf-8 "$PY" tool_gui_import.py template --tool kestrel
+PYTHONIOENCODING=utf-8 "$PY" tools_bridge.py run-start --tool plumelens --version 0.7.10
+PYTHONIOENCODING=utf-8 "$PY" tool_gui_import.py import --tool plumelens 导出.csv --run-id <ID>
+
+# 汇总报告
+PYTHONIOENCODING=utf-8 "$PY" make_tool_report.py
+```
+
+### 关键结论
+
+- **373 类只在 p≥0.5 时采信**：全量 top1 一致率仅 50%，但高置信档 78.4%。低置信时错误率过半，所以只写 `species_alt`，不动 `species_final`。
+- **鸟眼评分不是 q_focus 的重复指标**：秩相关 0.107、连拍组 top1 只 62% 重合。两者应并存，由人工判断哪个更可信。
+- **命名体系必须映射**：库里「白鹭」对应模型的「大白鹭/中白鹭/小白鹭」，直接按字面比会把一致率低估近 20 个百分点。
+- **AGPL 权重注意**：synthet / SuperPicky / Kestrel 是 AGPL，权重不可商用；Firefly-ZJ 是 MIT。
+
+- **头部锐度 ≠ 框内锐度（两次独立验证）**：synthet 秩相关 0.107、SuperPicky 0.053，美学分甚至是 -0.099。三种分数并存，别混着排序。
+- **`focus_status` 是批内相对档**（BEST>GOOD>BAD>WORST），不是绝对合焦判定。0 星那张也能得 GOOD，但头部锐度绝对值只有 59（2 星都是 190+）。
+
+交付：`外部工具测量汇总_20261211.xlsx`（工具状态 / 高分帧对比 / 评分差异 / 命名映射）。
+
+---
+
+## 版本管理
+
+**当前版本：`v1.5.0`（2026-12-11）· 数据库 schema：`v4`**
+
+```bash
+PYTHONIOENCODING=utf-8 "$PY" birddb.py version
+```
+
+输出项目版本、schema 版本、数据条数和全部组件版本。
+
+**规则**：
+- 版本号定义在 `_version.py`，改版本只改这一个文件，其他脚本 import
+- 主版本＝形态变化（脚本→数据库 v1.0.0）；次版本＝新能力链；修订号＝小修/统计/文档
+- 数据库 schema 版本独立（`PRAGMA user_version`），与项目版本解耦；`connect()` 自动补列建表并写版本号
+
+**历史版本**（从 12-08 追溯编号，详见 `CHANGELOG.md`）：
+
+| 版本 | 日期 | 事件 |
+|---|---|---|
+| v0.1.0 | 12-08 上午 | 甄选 v1：CR2 抽帧 + YOLO + 相位堆栈 |
+| v0.2.0 | 12-08 晚 | 甄选 v2：RAW 全解码 + ECC + 自适应锐化 |
+| v0.3.0 | 12-10 | 全量精华 3097 → 156 张 |
+| v0.4.0 / v0.4.1 | 12-10 | 精修 v1 / v2（8 张） |
+| v1.0.0 | 12-10 | 建库，一次性脚本 → 可累积数据库 |
+| v1.1.0 | 12-11 上午 | online 失效机制 + 新批次入库 |
+| v1.2.0 | 12-11 15:40 | relocate + Z 盘迁移 + CLIP 39 种 |
+| v1.3.0 | 12-11 15:46 | EXIF 曝光参数全量回填 |
+| v1.4.0 | 12-11 16:03 | 高分片快门/ISO 统计 |
+| v1.5.0 | 12-11 16:50 | 5 工具统一入库，2 家实测 |
+| **v1.5.1** | 12-11 17:30 | SuperPicky 源码 CLI 实测 30 张 |
+
+**发版四步**：改 `_version.py` → 升 `SCHEMA_VERSION`（若动表）→ 更新 `CHANGELOG.md` → 跑 `birddb.py version` + viewer 浏览器验证。
+
+> ⚠️ 项目根目录**不是 git 仓库**。版本历史靠 `CHANGELOG.md` + `.workbuddy/memory/` 日志，没有 code diff 可回溯。若要 `git init`，务必排除照片目录和 `鸟片库.db`。
