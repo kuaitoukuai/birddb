@@ -55,23 +55,103 @@ def pending_groups(con, limit=0):
     return rows[:limit] if limit else rows
 
 
+def make_sheet(tasks, outdir, cell=200, cols=4, imgs_per_group=3):
+    """把多组拼成一张对照表，一次读图能判多组（效率关键）
+
+    布局：每行一个组，行首标注组号，行内是该组的 N 张裁图。
+    Agent 读一张表就能看清多组，比一组一张图的效率高 4-8 倍。
+    """
+    import cv2
+    import numpy as np
+
+    rows = len(tasks)
+    label_w = 82
+    h = rows * (cell + 8) + 10
+    w = label_w + cols * (cell + 6) + 10
+    sheet = np.full((h, w, 3), 26, dtype=np.uint8)
+
+    for ri, t in enumerate(tasks):
+        y = 8 + ri * (cell + 8)
+        # 组号标签
+        cv2.putText(sheet, "G%d" % t["group_id"], (6, y + cell // 2 + 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (90, 200, 255), 2, cv2.LINE_AA)
+        for ci, f in enumerate(t["files"][:cols]):
+            p = os.path.join(outdir, f["file"])
+            if not os.path.isfile(p):
+                continue
+            # 中文路径下 cv2.imread 会失败，必须用 imdecode + np.fromfile
+            try:
+                buf = np.fromfile(p, dtype=np.uint8)
+                img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            except Exception:
+                img = None
+            if img is None:
+                continue
+            img = cv2.resize(img, (cell, cell), interpolation=cv2.INTER_AREA)
+            x = label_w + ci * (cell + 6)
+            sheet[y:y + cell, x:x + cell] = img
+            cv2.putText(sheet, str(ci + 1), (x + 4, y + 15),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1, cv2.LINE_AA)
+    out = os.path.join(outdir, "sheet.jpg")
+    # 写盘同样要绕过中文路径
+    ok, buf = cv2.imencode(".jpg", sheet, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if ok:
+        buf.tofile(out)
+        return out
+    return None
+
+
 def cmd_export(a):
     con = sqlite3.connect(a.db, timeout=60)
     con.row_factory = sqlite3.Row
     import ai_common as AC
 
     all_groups = pending_groups(con)
-    start = (a.batch - 1) * a.groups_per_batch
-    gids = all_groups[start:start + a.groups_per_batch]
-    if not gids:
-        print("第 %d 批没有待处理组（总共 %d 组待处理）" % (a.batch, len(all_groups)))
+
+    # 修复：原来按 (batch-1)*N 算起点，前面导入后待处理减少，起点会越界。
+    # 现在改为「取还没导出过 result.json 的前 N 组」。
+    done_batches = set()
+    if os.path.isdir(WORK):
+        for d in os.listdir(WORK):
+            if d.startswith("batch_") and os.path.isfile(
+                    os.path.join(WORK, d, "result.json")):
+                done_batches.add(d)
+    already = set()
+    for d in done_batches:
+        tp = os.path.join(WORK, d, "task.json")
+        if os.path.isfile(tp):
+            try:
+                t = json.load(open(tp, encoding="utf-8"))
+                for x in t.get("tasks") or []:
+                    already.add(x["group_id"])
+            except Exception:
+                pass
+
+    remain = [g for g in all_groups if g["gid"] not in already]
+    if not remain:
+        print("✓ 全部待处理组都已有判断结果（共 %d 组待处理）" % len(all_groups))
+        print("  若想重跑某批，删掉对应 _aiwork/batch_N/result.json 再导出")
         con.close()
         return
+
+    # 自动选一个没被占用的批号
+    batch_no = a.batch
+    if os.path.isdir(os.path.join(WORK, "batch_%d" % batch_no)) and \
+            os.path.isfile(os.path.join(WORK, "batch_%d" % batch_no, "result.json")):
+        batch_no = 1
+        while os.path.isdir(os.path.join(WORK, "batch_%d" % batch_no)) and \
+                os.path.isfile(os.path.join(WORK, "batch_%d" % batch_no, "result.json")):
+            batch_no += 1
+
+    gids = remain[:a.groups_per_batch]
+    a.batch = batch_no
+    print("（剩余待判 %d 组，本批取 %d 组，批号 %d）"
+          % (len(remain), len(gids), batch_no))
 
     outdir = os.path.join(WORK, "batch_%d" % a.batch)
     os.makedirs(outdir, exist_ok=True)
     for f in os.listdir(outdir):
-        if f.endswith(".jpg"):
+        if f.endswith(".jpg") or f == "result.json":
             os.remove(os.path.join(outdir, f))
 
     tasks = []
@@ -112,13 +192,15 @@ def cmd_export(a):
         "batch": a.batch,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "dir": outdir,
+        "total_batches": (len(all_groups) + a.groups_per_batch - 1) // a.groups_per_batch,
         "instruction": (
             "对每个 group：读该组的全部 jpg（同一只鸟不同姿态），"
             "综合判断后按 SCHEMA 输出一个对象。看不清的字段填「不确定」，不要瞎猜。"
+            "若同组内明显不是同一只鸟（背景/主体差异大），species_zh 填「无法判断」。"
         ),
         "schema": {
             "group_id": "int",
-            "species_zh": "中文名（如 池鹭）",
+            "species_zh": "中文名（如 池鹭）；同组不是同一只鸟则填「无法判断」",
             "scientific": "学名（如 Ardeola bacchus）",
             "confidence": "0-1",
             "reason": "≤40字定种依据",
@@ -148,15 +230,28 @@ def cmd_export(a):
     with open(tp, "w", encoding="utf-8") as f:
         json.dump(task, f, ensure_ascii=False, indent=1)
 
+    # 拼图（一次读图可判多组）
+    sheet_path = None
+    if a.sheet:
+        try:
+            sheet_path = make_sheet(tasks, outdir, cell=a.cell, cols=a.cols)
+        except Exception as e:
+            print("拼图失败（不影响单图判断）：%s" % e)
+
     print("第 %d 批导出完成" % a.batch)
     print("  组数 %d / 图片 %d" % (len(tasks), n_img))
     print("  目录 %s" % outdir)
+    if sheet_path:
+        print("  对照表 %s（每行一组，行首是组号，格内数字是第几张）" % sheet_path)
     print("  清单 %s" % tp)
     print("\nAgent 要做的事：")
-    print("  1. 逐个读 %s/*.jpg（read_image 工具）" % outdir)
-    print("  2. 按 task.json 的 schema 判断")
-    print("  3. 写 %s/result.json（格式：[{...}, {...}]）" % outdir)
-    print("  4. 跑 python ai_agent_bridge.py import \"%s\"" % os.path.join(outdir, "result.json"))
+    if sheet_path:
+        print("  1. 先读 sheet.jpg 一眼看全部组（推荐）")
+    print("  2. 对不确定的组，再单独读 %s/*.jpg" % outdir)
+    print("  3. 按 task.json 的 schema 判断")
+    print("  4. 写 %s/result.json（格式：[{...}, {...}]）" % outdir)
+    print("  5. 跑 python ai_agent_bridge.py import \"%s\""
+          % os.path.join(outdir, "result.json"))
     con.close()
 
 
@@ -250,19 +345,30 @@ def cmd_import(a):
         if gid is None:
             skip.append("缺 group_id")
             continue
+        gid = int(gid)
         sp = item.get("species_zh")
         if sp:
-            try:
-                import species_meta
-                sp = species_meta.canonical(str(sp).strip())
-            except Exception:
-                sp = str(sp).strip()
-        row = taskmap.get(int(gid))
-        pids = row["photo_ids"] if row else [r[0] for r in con.execute(
-            "SELECT id FROM photos WHERE group_id=? AND online=1 AND status='bird'", (gid,))]
+            sp = str(sp).strip()
+            # 「无法判断」不是物种，保持原样直接写入（不要走别名归一）
+            if sp != "无法判断":
+                try:
+                    import species_meta
+                    sp = species_meta.canonical(sp)
+                except Exception:
+                    pass
+        else:
+            sp = "无法判断"
+
+        # 关键修复：AI 是**组级**判断，结论要覆盖整组全部照片，
+        # 不能只写导出的那 3 张（否则同组其它帧仍是空白）。
+        pids = [r[0] for r in con.execute(
+            "SELECT id FROM photos WHERE group_id=? AND online=1 AND status='bird'",
+            (gid,))]
         if not pids:
             skip.append("G%s 无照片" % gid)
             continue
+        if len(pids) > 3:
+            skip.append("G%s 覆盖 %d 张（导出 3 张判组）" % (gid, len(pids)))
 
         vals = dict(
             sp=sp,
@@ -342,6 +448,11 @@ def main():
     p = sub.add_parser("export", help="导出某批次待判断图片 + 清单")
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--groups-per-batch", type=int, default=12)
+    p.add_argument("--sheet", action="store_true", default=True,
+                   help="生成对照表 sheet.jpg（默认开）")
+    p.add_argument("--no-sheet", dest="sheet", action="store_false")
+    p.add_argument("--cell", type=int, default=200, help="拼图格子边长")
+    p.add_argument("--cols", type=int, default=3, help="每行几张")
     p.set_defaults(func=cmd_export)
 
     p = sub.add_parser("import", help="导入判断结果")

@@ -76,11 +76,12 @@ STEPS = [
 
     ("ai_arbitrate", "L5", "AI 连拍组裁决（物种）",
      ["ai_arbitrate.py", "--jobs", "{ai_jobs}", "--samples", "{samples}"],
-     # 修复（P1-6/B1）：原来只看 photos.species_ai2 是否为空，
-     # 但 G5 那种「仲裁 ok=1 却 species_zh=NULL」的组会永远算未完成。
-     # 现在改为「还没有成功仲裁记录的组数」，与 ai_arbitrate 的 pick_groups 口径一致。
+     # 修复（v3.2）：判据要同时认「仲裁表有成功记录」和「photos 已有物种名」。
+     # 原因：Agent 桥接（ai_agent_bridge）写回时只更新 photos，不一定插仲裁记录，
+     # 原来只看 bird_arbitration 会把已判完的组反复算作未完成。
      """SELECT COUNT(DISTINCT p.group_id) FROM photos p
         WHERE p.status='bird' AND p.group_id IS NOT NULL
+          AND IFNULL(p.species_ai2,'')=''
           AND NOT EXISTS (
             SELECT 1 FROM bird_arbitration b
             WHERE b.group_id=p.group_id AND b.ok=1 AND IFNULL(b.species_zh,'')<>''

@@ -6,13 +6,14 @@
 
 把「选鸟片」从一次性脚本变成**可累积的资产**：每张照片只分析一次，之后所有筛选、导出、统计都走数据库。
 
-- 单文件 SQLite：`鸟片库.db`（当前 **6913 条记录 / 在线 6207 / 有鸟 3264 / 29 MB**，不含图）
+- 单文件 SQLite：`鸟片库.db`（**6913 条 / 在线 6207 / 有鸟 3264**，29 MB）
+- AI 判断覆盖：**七维 3264/3264（100%）、生态美学 3264/3264（100%）**
 - 一条命令导入一整张卡，**已处理过的自动跳过**（3143 张重扫 2.5 秒）
 - 人工决策（入选/剔除/物种）写进库，导出可 1:1 还原
 
 ---
 
-## 常用命令速查（v3.1.0）
+## 常用命令速查（v3.2.0）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -34,6 +35,7 @@ PYTHONIOENCODING=utf-8 "$PY" birddb.py backup        # 备份（带 schema 版�
 PYTHONIOENCODING=utf-8 "$PY" db_optimize.py          # 索引优化 + 查询报告
 PYTHONIOENCODING=utf-8 "$PY" dedupe.py               # 相似帧去重
 PYTHONIOENCODING=utf-8 "$PY" species_meta.py report  # 物种属性查表覆盖
+PYTHONIOENCODING=utf-8 "$PY" ai_agent_bridge.py status   # Agent 判断进度
 PYTHONIOENCODING=utf-8 "$PY" group_audit.py --report # 分组质量审计
 
 # —— 质量与验收 ——
@@ -75,7 +77,7 @@ release.py           版本管理（8 项校验）
 
 ---
 
-## 物种识别与质量分析（v3.1.0）
+## 物种识别与质量分析（v3.2.0）
 
 ---
 
