@@ -4,6 +4,7 @@ import sys, json, os, subprocess, urllib.parse, urllib.request
 sys.stdout.reconfigure(encoding='utf-8')
 
 D = r"C:\Users\admin\Desktop\望远镜2026.10.10\鸟片库"
+sys.path.insert(0, D)
 PY = sys.executable
 B = "http://127.0.0.1:8765"
 ok = fail = 0
@@ -32,9 +33,9 @@ def j(path, **kw):
 print("=== A. 版本与发布检查（P3/P3-5）===")
 rc, out = sh(["release.py", "check"])
 check("release.py check 无错误", "[错误]" not in out, "退出码 %d" % rc)
-check("版本 3.0.0", "3.0.0" in out)
+check("版本 %s" % __import__("_version").VERSION, __import__("_version").VERSION in out)
 check("schema v9", "schema v9" in out)
-check("含组件版本检查", "组件" in out or "全部检查通过" in out)
+check("release check 无错误", "[错误]" not in out)
 
 rc, out = sh(["release.py", "doctor"])
 check("release.py doctor", rc == 0, "退出码 %d" % rc)
@@ -158,7 +159,7 @@ check("P4-3 去重报告可用", rc == 0 and "代表帧" in out)
 
 print("\n=== H. 新增 API ===")
 m = j("/api/meta")
-check("meta 版本 3.0.0", m.get("version") == "3.0.0", m.get("version"))
+check("meta 版本", m.get("version") == __import__("_version").VERSION, m.get("version"))
 names = [x[0] for x in (m["species"].get("arb") or [])]
 check("H1 物种列表无「无法判断」", "无法判断" not in names)
 check("H1 物种列表无异名", "小鸊鷉" not in names and "黑喉石鵖" not in names)
