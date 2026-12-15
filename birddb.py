@@ -863,6 +863,12 @@ def _write_results(con, buf):
 
 # ============================== group / score ==============================
 
+# 一组连拍的最大时间跨度（秒）。超过就不是同一轮连拍了。
+# 实测有组跨了 68 分钟（G439）、60 分钟（G507），那是把多次独立拍摄并进一组。
+# 一轮连拍按快门通常 < 60 秒，上限取 120 秒留余量。
+MAX_GROUP_SPAN_S = 120.0
+
+
 def cmd_group(args):
     """连拍分组。默认增量：只处理尚未分组的帧，已有组号永不变动。
     --rebuild 才全量重排（组号会变，慎用）。"""
@@ -898,7 +904,7 @@ def cmd_group(args):
     if cur:
         tmp.append(cur)
 
-    # 2. 每个临时组尝试并入已有组（同 dir，端点差 <= gap）
+    # 2. 每个临时组尝试并入已有组（同 dir、端点差 <= gap、且**同一天**）
     nid = con.execute("SELECT COALESCE(MAX(id),0) FROM groups").fetchone()[0]
     new_cnt = merge_cnt = 0
     for g in tmp:
@@ -909,6 +915,17 @@ def cmd_group(args):
             for r in con.execute("SELECT id,t0,t1 FROM groups WHERE dir=?", (d,)):
                 a, b = _parse_dt(r["t0"]), _parse_dt(r["t1"])
                 if not a or not b:
+                    continue
+                # 修复（v3.2.1）：原来只比较端点时间差，没校验是否同一天。
+                # 后果：12-11 12:42 和 12-13 16:10 两次不同拍摄会因端点接近而被
+                # 合并进同一组（实测 G402/G407/G409 就有跨 2 天的成员）。
+                if a.date() != t_first.date():
+                    continue
+                # 第二轮修复：即使同一天，也要限制「并组后的总跨度」。
+                # 连拍一轮通常 < 60 秒；实测有组跨了 68 分钟（G439），
+                # 那是把多次独立拍摄并进了一组。上限取 120 秒留余量。
+                merged_span = (max(b, t_last) - min(a, t_first)).total_seconds()
+                if merged_span > MAX_GROUP_SPAN_S:
                     continue
                 if abs((t_first - b).total_seconds()) <= gap or abs((t_last - a).total_seconds()) <= gap:
                     hit = r["id"]
