@@ -252,6 +252,22 @@ def guide_file(any=""):
                                "物种图鉴_%s.html" % any, mimetype="text/html")
 
 
+@app.route("/时间线_<any>.html")
+def timeline_file(any=""):
+    """时间线图表（timeline.py --html 生成）"""
+    from flask import send_from_directory
+    return send_from_directory(os.path.dirname(os.path.abspath(__file__)),
+                               "时间线_%s.html" % any, mimetype="text/html")
+
+
+@app.route("/报告_<any>.html")
+def report_file(any=""):
+    """通用报告页"""
+    from flask import send_from_directory
+    return send_from_directory(os.path.dirname(os.path.abspath(__file__)),
+                               "报告_%s.html" % any, mimetype="text/html")
+
+
 @app.route("/favicon.ico")
 def favicon():
     return Response(status=204)
