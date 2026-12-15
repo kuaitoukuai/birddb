@@ -1,0 +1,877 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const S = {page:1, size:60, total:0, items:[], cur:-1, kind:'crop', scale:1, tx:0, ty:0,
+           meta:null, fitScale:1, natW:0, natH:0, dragging:false, lastReq:0, t:null,
+           loadedMax:0, loading:false, theme:'dark'};
+
+/* ---------------- 工具 ---------------- */
+const esc = s => (s==null?'':String(s)).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtP = p => p==null ? '—' : (p*100).toFixed(1)+'%';
+const fmtN = (v,d=1) => v==null ? '—' : Number(v).toFixed(d);
+function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('show');
+  clearTimeout(S.t); S.t=setTimeout(()=>t.classList.remove('show'), 1400); }
+function val(id){ const e=$(id); return e ? (e.value||'').trim() : ''; }
+function num(id){ const v=val(id); return v==='' ? '' : v; }
+
+/* ---------------- 筛选参数 ---------------- */
+const FILTERS = ['f_status','f_verdict','f_date_from','f_date_to','f_score_min','f_score_max',
+  'f_model','f_species','f_conf_min','f_conf_max','f_has','f_agree','f_box_min','f_box_max',
+  'f_iso_min','f_iso_max','f_shutter','f_group','f_q','f_online','f_order','f_size',
+  'f_action','f_eye','f_head_min','f_head_max','f_has_pose',
+  'f_has_arb','f_arb_vote','f_arb_conf_min','f_arb_stab_min',
+  'f_ai_age','f_ai_sex','f_ai_pose','f_ai_habitat','f_ai_quality',
+  'f_ai_resident','f_ai_protect','f_ai_rarity','f_ai_light','f_ai_comp','f_ai_env',
+  'f_aesthetic_min','f_bgclean_min'];
+// has_extra / has_extra2 / 美学归一化 / 组内最佳帧 都由 chips 按钮设置，无下拉框
+let HAS_EXTRA = '', HAS_EXTRA2 = '', AESNORM = '', BEST_FRAME = '';
+
+function params(extra){
+  const p = new URLSearchParams();
+  p.set('page', S.page); p.set('size', S.size);
+  const map = {f_status:'status', f_verdict:'verdict', f_date_from:'date_from', f_date_to:'date_to',
+    f_score_min:'score_min', f_score_max:'score_max', f_model:'model', f_species:'species',
+    f_conf_min:'conf_min', f_conf_max:'conf_max', f_has:'has', f_agree:'agree',
+    f_box_min:'box_min', f_box_max:'box_max', f_iso_min:'iso_min', f_iso_max:'iso_max',
+    f_shutter:'shutter_max', f_group:'group', f_q:'q', f_online:'online', f_order:'order',
+    f_action:'action', f_eye:'eye', f_head_min:'head_min', f_head_max:'head_max',
+    f_has_pose:'has_pose', f_has_arb:'has_arb', f_arb_vote:'arb_vote',
+    f_arb_conf_min:'arb_conf_min', f_arb_stab_min:'arb_stab_min',
+    f_ai_age:'ai_age', f_ai_sex:'ai_sex', f_ai_pose:'ai_pose',
+    f_ai_habitat:'ai_habitat', f_ai_quality:'ai_quality',
+    f_ai_resident:'ai_resident', f_ai_protect:'ai_protect', f_ai_rarity:'ai_rarity',
+    f_ai_light:'ai_light', f_ai_comp:'ai_comp', f_ai_env:'ai_env',
+    f_aesthetic_min:'aesthetic_min', f_bgclean_min:'bgclean_min'};
+  for(const id in map){ const v=val(id); if(v!=='') p.set(map[id], v); }
+  if(HAS_EXTRA) p.set('has_extra', HAS_EXTRA);
+  if(HAS_EXTRA2) p.set('has_extra2', HAS_EXTRA2);
+  if(AESNORM) p.set('aesnorm_min', AESNORM);
+  if(BEST_FRAME) p.set('best_frame', BEST_FRAME);
+  if(extra) for(const k in extra) p.set(k, extra[k]);
+  return p;
+}
+
+/* ---------------- 物种下拉（随模型切换） ---------------- */
+function fillSpecies(){
+  const m = val('f_model') || 'arb';
+  const sel = $('f_species');
+  const keep = sel.value;
+  const list = (S.meta && S.meta.species && S.meta.species[m]) || [];
+  const tot = list.reduce((a,x)=>a+x[1],0);
+  const names = {arb:'AI 连拍裁决', ens:'融合结论', bt:'BirdTrace', alt:'firefly373',
+                 ai:'CLIP-b32', l14:'CLIP-l14', final:'旧最终结论'};
+  if(!list.length){
+    sel.innerHTML = '<option value="">'+(names[m]||m)+' 暂无结果，先跑识别</option>';
+    return;
+  }
+  sel.innerHTML = '<option value="">全部物种（'+tot+' 张）</option>';
+  for(const [name, n] of list){
+    const o = document.createElement('option');
+    o.value = name; o.textContent = name + ' (' + n + ')';
+    sel.appendChild(o);
+  }
+  if(keep && [...sel.options].some(o=>o.value===keep)) sel.value = keep;
+}
+
+/* ---------------- 列表 ---------------- */
+async function load(){
+  const p = params();
+  const r = await fetch('/api/list?' + p.toString());
+  const d = await r.json();
+  S.items = d.items || []; S.total = d.total || 0;
+  const pages = Math.max(1, Math.ceil(S.total / S.size));
+  if(S.page > pages && pages >= 1){ S.page = pages; return load(); }
+  const model = val('f_model') || 'final';
+  $('stat').innerHTML = '共 <b>' + S.total + '</b> 张 · 第 ' + S.page + '/' + pages + ' 页 · 用时 ' + (d.ms||0) + 'ms';
+
+  const g = $('grid');
+  if(!S.items.length){
+    g.innerHTML = '<div class="empty">没有匹配的照片<br><br>试试放宽日期或分数条件</div>';
+    renderPager(pages); return;
+  }
+  g.innerHTML = S.items.map((x,i)=>{
+    const v = x.verdict || '';
+    const tag = v ? '<div class="tag '+v+'">'+(v==='pick'?'入选':v==='reject'?'剔除':'存疑')+'</div>' : '';
+    const sc = x.score!=null ? '<div class="badge">'+Math.round(x.score)+'</div>' : '';
+    const badges = [];
+    if(x.species_ai2) badges.push('<i style="color:var(--acc)">AI</i>');
+    if(x.species_ens) badges.push('<i>融合</i>');
+    if(x.species_bt) badges.push('<i>BT</i>');
+    if(x.species_alt) badges.push('<i>373</i>');
+    if(x.species_ai) badges.push('<i>b32</i>');
+    if(x.action) badges.push('<i style="color:'+(x.action==='飞行'?'var(--warn)':'var(--fg2)')+'">'+esc(x.action)+'</i>');
+    if(x.eye_l_vis!=null && x.eye_r_vis!=null && (x.eye_l_vis>=0.3 || x.eye_r_vis>=0.3))
+      badges.push('<i style="color:var(--ok)">眼</i>');
+    const mb = badges.length ? '<div class="mbadge">'+badges.join('')+'</div>' : '';
+    const sp = x.sp_show ? esc(x.sp_show) + (x.sp_p_show!=null ? ' <span style="color:var(--sp)">'+Math.round(x.sp_p_show*100)+'%</span>' : '')
+                         : '<span style="color:var(--fg4)">未识别</span>';
+    const ph = x.online
+      ? '<img class="ph" loading="lazy" src="/thumb/'+x.id+'">'
+      : '<div class="ph miss">源文件已失效</div>';
+    const when = (x.shot_at||'').replace(/^(\d{4}):(\d\d):(\d\d)\s*/,'$1-$2-$3 ');
+    return '<div class="card" data-i="'+i+'" onclick="openLb('+i+')">'+ph+tag+sc+
+      '<div class="meta"><div class="nm">'+esc(x.name)+'</div>'+
+      '<div class="sp">'+sp+'</div>'+
+      '<div class="ex">G'+esc(x.group_id||0)+' · '+esc(when.slice(5,16))+'</div>'+
+      '<div class="ex">'+esc(x.shutter||'—')+' · ISO '+esc(x.iso!=null?x.iso:'—')+
+        (x.box_long?' · '+Math.round(x.box_long)+'px':'')+
+        (x.q_head?' · 头'+Math.round(x.q_head):'')+'</div>'+
+      (mb || '')+'</div></div>';
+  }).join('');
+  renderPager(pages);
+}
+
+function renderPager(pages){
+  const p = $('pager');
+  let html = '<button onclick="goPage(1)"'+(S.page<=1?' disabled':'')+'>首页</button>'+
+             '<button onclick="goPage('+(S.page-1)+')"'+(S.page<=1?' disabled':'')+'>上一页</button>'+
+             '<span>'+S.page+' / '+pages+'</span>'+
+             '<button onclick="goPage('+(S.page+1)+')"'+(S.page>=pages?' disabled':'')+'>下一页</button>'+
+             '<button onclick="goPage('+pages+')"'+(S.page>=pages?' disabled':'')+'>末页</button>';
+  p.innerHTML = html;
+}
+function goPage(n){ const pages=Math.max(1,Math.ceil(S.total/S.size));
+  n = Math.min(Math.max(1,n), pages); if(n===S.page) return; S.page=n; load();
+  $('content').scrollTop = 0; }
+
+/* ---------------- 大图 ---------------- */
+function imgUrl(maxpx){
+  const x = S.items[S.cur]; if(!x) return '';
+  const pad = S.kind==='crop' ? 0.35 : 0;
+  return '/image/'+x.id+'?kind='+S.kind+'&pad='+pad+'&max='+(maxpx||0)+'&t='+(x.mtime||0);
+}
+
+function applyTransform(){
+  const im = $('lbImg');
+  im.style.transform = 'translate(-50%,-50%) translate('+S.tx+'px,'+S.ty+'px) scale('+S.scale+')';
+  $('lb_lv').textContent = Math.round(S.scale*100)+'%';
+}
+
+function fitImage(){
+  const im = $('lbImg');
+  const st = $('lbStage');
+  if(!im.naturalWidth){ return; }
+  const aw = st.clientWidth - 24, ah = st.clientHeight - 96;
+  const s = Math.min(aw/im.naturalWidth, ah/im.naturalHeight);
+  S.fitScale = s > 0 ? s : 1;
+  S.scale = S.fitScale; S.tx = 0; S.ty = 0;
+  im.style.width = im.naturalWidth + 'px';
+  im.style.height = im.naturalHeight + 'px';
+  applyTransform();
+}
+
+function loadBig(maxpx){
+  const im = $('lbImg');
+  im.onload = () => {
+    im.style.width = im.naturalWidth + 'px';
+    im.style.height = im.naturalHeight + 'px';
+    fitImage();
+  };
+  im.onerror = () => { toast('图片加载失败（源文件可能已被移动）'); };
+  S.loadedMax = maxpx || 0;
+  im.src = imgUrl(maxpx);
+}
+
+/* 高清替换：低清先显示，放大后无缝换更高分辨率 */
+function upgradeIfNeeded(){
+  if(S.loadedMax >= 2400 || S.loading) return;
+  const im = $('lbImg');
+  if(!im.naturalWidth) return;
+  if(S.scale * Math.max(im.naturalWidth, im.naturalHeight) < 1500) return;
+  S.loading = true;
+  const url = imgUrl(2400);
+  const pre = new Image();
+  pre.onload = () => {
+    S.loading = false;
+    const ks = S.scale, kx = S.tx, ky = S.ty;
+    im.src = url;
+    im.onload = () => {
+      im.style.width = im.naturalWidth + 'px';
+      im.style.height = im.naturalHeight + 'px';
+      S.scale = ks; S.tx = kx; S.ty = ky;
+      applyTransform();
+    };
+    S.loadedMax = 2400;
+  };
+  pre.onerror = () => { S.loading = false; };
+  pre.src = url;
+}
+
+async function openLb(i){
+  S.cur = i;
+  const x = S.items[i];
+  $('lb').classList.add('show');
+  document.querySelectorAll('.card.sel').forEach(e=>e.classList.remove('sel'));
+  const card = document.querySelector('.card[data-i="'+i+'"]');
+  if(card) card.classList.add('sel');
+
+  $('lb_name').textContent = x.name || '—';
+  $('lb_dim').textContent = 'G'+(x.group_id||0)+' · '+(x.shot_at||'')+' · '+(x.W||'?')+'×'+(x.H||'?');
+  $('lbPrev').disabled = (i <= 0);
+  $('lbNext').disabled = (i >= S.items.length-1);
+  $('lb_dim').textContent += ' · ' + (i+1) + '/' + S.items.length;
+  S.kind = 'crop'; $('btn_kind').textContent = '切全幅';
+  S.scale = 1; S.tx = 0; S.ty = 0;
+  S.loadedMax = 0; S.loading = false;
+  loadBig(2400);
+  await loadDetail(x.id);
+}
+
+async function loadDetail(pid){
+  let d;
+  try { d = await (await fetch('/api/detail/'+pid)).json(); }
+  catch(e){ return; }
+  if(!d.ok){ $('lb_species').innerHTML='<h3>详情</h3><div style="color:var(--bad)">'+esc(d.msg||'读取失败')+'</div>'; return; }
+  renderSpecies(d); renderPhoto(d); renderDets(d); renderTools(d);
+}
+
+function spBox(title, name, p, top3, cls){
+  const has = name && name !== '';
+  return '<div class="spbox '+(cls||'')+'"><div class="t">'+esc(title)+'</div>'+
+    '<div class="n'+(has?'':' na')+'">'+esc(has?name:'无结果')+'</div>'+
+    (p!=null ? '<div class="p">置信 '+fmtP(p)+'</div><div class="bar"><i style="width:'+Math.min(100,p*100)+'%"></i></div>' : '')+
+    (top3 && top3.length ? '<div class="t3">'+top3.map(t=>esc(t.zh||t.sp||'')+' '+fmtP(t.p)).join(' · ')+'</div>' : '')+
+  '</div>';
+}
+
+function parseT3(s){
+  if(!s) return [];
+  try { const a = JSON.parse(s); return Array.isArray(a)?a.slice(0,3):[]; } catch(e){ return []; }
+}
+
+function renderSpecies(d){
+  const p = d.photo;
+  const lab = d.labels && d.labels.length ? d.labels[d.labels.length-1] : null;
+  let h = '<h3>物种 · 多模型并列</h3>';
+  h += spBox('人工标注（labels.species）', lab && lab.species ? lab.species : '', null, null, 'human');
+
+  // AI 连拍组裁决（当前最准）
+  if(p.species_ai2){
+    const vm = {correct:'纠正原模型', confirm:'确认原模型', unsure:'存疑', new:'新增'};
+    const vc = {correct:'var(--warn)', confirm:'var(--ok)', unsure:'var(--fg3)', new:'var(--acc)'};
+    let a = '<div class="spbox ens"><div class="t">AI 连拍裁决（多图综合 · '+
+      (d.arb ? d.arb.model : '')+'）</div>'+
+      '<div class="n">'+esc(p.species_ai2)+'</div>'+
+      (p.species_ai2_sci ? '<div class="t3">'+esc(p.species_ai2_sci)+'</div>' : '')+
+      (p.species_ai2_p!=null ? '<div class="p">置信 '+fmtP(p.species_ai2_p)+'</div>'+
+        '<div class="bar"><i style="width:'+Math.round(p.species_ai2_p*100)+'%"></i></div>' : '');
+    if(p.species_ai2_stab!=null){
+      a += '<div class="t3">自洽率 '+fmtP(p.species_ai2_stab)+
+        (d.arb && d.arb.consensus ? '（'+esc(d.arb.consensus)+'）' : '')+'</div>';
+    }
+    if(p.species_ai2_vote){
+      a += '<div class="t3" style="color:'+(vc[p.species_ai2_vote]||'var(--fg3)')+'">'+
+        esc(vm[p.species_ai2_vote]||p.species_ai2_vote)+'</div>';
+    }
+    if(p.species_ai2_reason){
+      a += '<div class="t3" style="color:var(--fg2)">依据：'+esc(p.species_ai2_reason)+'</div>';
+    }
+    if(d.arb && d.arb.features && d.arb.features.length){
+      a += '<div class="t3">' + d.arb.features.map(f=>'<span class="pill">'+esc(f)+'</span>').join('') + '</div>';
+    }
+    if(d.arb && d.arb.alternatives && d.arb.alternatives.length){
+      a += '<div class="t3">易混：' + d.arb.alternatives.map(x=>
+        esc(x.species_zh)+' '+fmtP(x.confidence)).join(' · ') + '</div>';
+    }
+    if(p.species_ai2 && p.species_ai2 !== '无法判断'){
+      a += '<div style="margin-top:4px"><button data-know="'+esc(p.species_ai2)+
+        '" style="padding:2px 8px;font-size:11px">查看该物种知识库</button></div>';
+    }
+    a += '</div>';
+    h += a;
+  } else {
+    h += '<div class="spbox"><div class="t">AI 连拍裁决</div>'+
+         '<div class="n na">未裁决</div>'+
+         '<div class="t3">跑 ai_arbitrate.py 可让 AI 综合整组多张给出结论</div></div>';
+  }
+
+  // 融合结论
+  const ag = p.species_ens_agree;
+  const agTxt = ag === 1 ? ' · 两模型一致' : ag === 0 ? ' · 两模型不一致' : (ag === -1 ? ' · 仅单模型' : '');
+  h += spBox('融合结论（BirdTrace×2 + 373）' + agTxt, p.species_ens, p.species_ens_p, null, 'ens');
+
+  h += spBox('BirdTrace 10480类（中国先验 · 实测76%）', p.species_bt, p.species_bt_p,
+             parseT3(p.species_bt_top3), 'bt');
+  h += spBox('firefly373 中国鸟373类', p.species_alt, p.species_alt_p, parseT3(p.species_alt_top3));
+  h += spBox('CLIP-b32（旧·60类 · 实测48%）', p.species_ai, p.species_p, parseT3(p.species_top3));
+  h += spBox('CLIP-l14（旧·60类）', p.species_l14, p.species_l14_p, parseT3(p.species_l14_top3));
+  h += spBox('旧最终结论（species_final · '+(p.species_final_src||'未定')+'）', p.species_final, null, null, 'final');
+
+  // AI 额外判断（年龄/性别/姿态/生境/羽色/行为/可辨识度）
+  if(p.ai_extra_at){
+    let e = '<h3 style="margin-top:10px">AI 额外判断</h3>';
+    e += '<div class="spbox act"><div class="t">可辨识度（这张能不能用来认鸟）</div>'+
+      '<div class="n'+(p.ai_quality?'':' na')+'">'+esc(p.ai_quality||'未判断')+'</div>'+
+      (p.ai_quality_reason?'<div class="t3" style="color:var(--fg2)">'+esc(p.ai_quality_reason)+'</div>':'')+
+      '</div>';
+    e += '<div class="spbox"><div class="t">年龄 / 性别（综合 '+(p.ai_extra_imgs||1)+' 张连拍判断）</div>'+
+      '<div class="t3" style="margin-top:3px">年龄：'+esc(p.ai_age||'不确定')+
+      (p.ai_age_conf!=null?'（'+fmtP(p.ai_age_conf)+'）':'')+
+      '　性别：'+esc(p.ai_sex||'不确定')+
+      (p.ai_sex_conf!=null && p.ai_sex_conf>0?'（'+fmtP(p.ai_sex_conf)+'）':'')+'</div>'+
+      (p.ai_age_sex_reason?'<div class="t3" style="color:var(--fg2)">依据：'+esc(p.ai_age_sex_reason)+'</div>':'')+
+      (p.ai_plumage?'<div class="t3">羽色：'+esc(p.ai_plumage)+'</div>':'')+'</div>';
+    e += '<div class="spbox"><div class="t">姿态 / 生境 / 行为</div>'+
+      '<div class="t3" style="margin-top:3px">'+
+      '<span class="pill">'+esc(p.ai_pose||'—')+'</span>'+
+      '<span class="pill">'+esc(p.ai_habitat||'—')+'</span></div>'+
+      (p.ai_behavior?'<div class="t3">'+esc(p.ai_behavior)+'</div>':'')+'</div>';
+    h += e;
+  }
+
+  // AI 生态属性 + 摄影美学（v9）
+  if(p.ai_extra2_at || p.ai_species_meta_at){
+    let g = '<h3 style="margin-top:10px">生态属性 · 摄影美学</h3>';
+    let srcTag = p.ai_protect_src==='china_protection'
+      ? '<span class="t3" style="color:var(--ok)">· 查表（国家重点保护名录）</span>' : '';
+    g += '<div class="spbox ens"><div class="t">生态属性（物种级'+srcTag+'）</div>'+
+      '<div class="t3" style="margin-top:3px">'+
+      '<span class="pill">'+esc(p.ai_resident||'—')+'</span>'+
+      '<span class="pill">'+esc(p.ai_protect||'—')+'</span>'+
+      '<span class="pill">'+esc(p.ai_rarity||'—')+'</span></div>'+
+      (p.ai_protect && p.ai_protect!=='无' && p.ai_protect!=='不确定'
+        ? '<div class="t3" style="color:var(--warn)">⚠ 受保护物种（'+esc(p.ai_protect)+'）</div>' : '')+'</div>';
+    g += '<div class="spbox"><div class="t">美学评分（这张作为作品）</div>'+
+      '<div class="n">'+(p.ai_aesthetic!=null?Math.round(p.ai_aesthetic)+' / 100':'无结果')+'</div>'+
+      (p.ai_aesthetic!=null?'<div class="bar"><i style="width:'+Math.round(p.ai_aesthetic)+'%"></i></div>':'')+
+      '<div class="t3" style="margin-top:3px">'+
+      '<span class="pill">'+esc(p.ai_light||'—')+'</span>'+
+      '<span class="pill">'+esc(p.ai_comp||'—')+'</span>'+
+      '<span class="pill">'+esc(p.ai_eye_contact||'—')+'</span></div>'+
+      '<div class="t3">环境：'+esc(p.ai_env||'—')+
+      (p.ai_bg_clean!=null?' · 背景净度 '+fmtP(p.ai_bg_clean):'')+
+      ' · 羽色 '+esc(p.ai_plumage_cat||'—')+'</div></div>';
+    h += g;
+  }
+
+  // birder 开源框架
+  if(p.species_bd){    h += spBox('birder 开源框架（'+(p.species_bd_src||'')+' · 实测对中国鸟种覆盖有限）',
+               p.species_bd_zh || p.species_bd, p.species_bd_p,
+               parseT3(p.species_bd_top3), '');
+  }
+
+  // 姿态 / 动作
+  if(p.pose_at || p.action){
+    let a = '<h3 style="margin-top:10px">姿态 · 动作 · 鸟眼</h3>';
+    a += '<div class="spbox act"><div class="t">动作（EfficientNet-B3 飞版检测）</div>'+
+      '<div class="n'+(p.action?'':' na')+'">'+esc(p.action || '未检测')+'</div>'+
+      (p.flight_p!=null ? '<div class="p">飞版概率 '+fmtP(p.flight_p)+'</div>'+
+        '<div class="bar"><i style="width:'+Math.round(p.flight_p*100)+'%"></i></div>' : '')+'</div>';
+    a += '<div class="spbox"><div class="t">头部锐度（眼周 Tenengrad，已做尺寸补偿）</div>'+
+      '<div class="n'+(p.q_head?'':' na')+'">'+(p.q_head!=null?Math.round(p.q_head)+' / 1000':'无结果')+'</div>'+
+      (p.q_head!=null ? '<div class="bar"><i style="width:'+Math.min(100,p.q_head/10)+'%"></i></div>' : '')+
+      (p.head_sharp!=null ? '<div class="t3">原始梯度 '+fmtN(p.head_sharp,1)+
+        (p.roi_px?' · ROI '+Math.round(p.roi_px)+'px':'')+'</div>' : '')+'</div>';
+    a += '<div class="spbox"><div class="t">鸟眼关键点（CUB-200 ResNet50）</div>'+
+      '<div class="t3" style="margin-top:3px">左眼 '+fmtP(p.eye_l_vis)+' · 右眼 '+fmtP(p.eye_r_vis)+
+      ' · 喙 '+fmtP(p.beak_vis)+'</div>'+
+      '<div class="t3">'+(p.eye_l_vis>=0.3 && p.eye_r_vis>=0.3 ? '✓ 双眼清晰可见'
+        : (p.eye_l_vis>=0.3 || p.eye_r_vis>=0.3 ? '仅单眼可见' : '双眼均不可见（侧面/背对/失焦）'))+'</div></div>';
+    h += a;
+  }
+  $('lb_species').innerHTML = h;
+}
+
+function renderPhoto(d){
+  const p = d.photo;
+  const rows = [
+    ['ID', p.id], ['文件名', p.name], ['状态', p.status], ['在线', p.online?'是':'否（源文件失效）'],
+    ['拍摄时间', p.shot_at], ['连拍组', p.group_id], ['综合分', fmtN(p.score)],
+    ['对焦锐度', fmtN(p.q_focus,3)], ['拉普拉斯', fmtN(p.q_lap,2)],
+    ['检测置信', fmtN(p.conf,3)], ['鸟框长边', p.box_long?Math.round(p.box_long)+' px':'—'],
+    ['鸟框占比', p.box_frac!=null?(p.box_frac*100).toFixed(2)+'%':'—'],
+    ['鸟数', p.n_bird], ['尺寸', (p.W||'?')+' × '+(p.H||'?')],
+    ['ISO', p.iso], ['快门', p.shutter], ['光圈', p.fnum], ['焦距', p.focal?p.focal+'mm':'—'],
+    ['曝光补偿', p.ev], ['测光', p.meter], ['白平衡', p.wb], ['模式', p.prog],
+    ['镜头', p.lens], ['机身', p.camera], ['过曝', fmtN(p.over,2)], ['欠曝', fmtN(p.under,2)],
+    ['鸟眼分', fmtN(p.q_eye,3)], ['鸟眼来源', p.q_eye_src],
+    ['导入批次', p.import_id], ['处理时间', p.processed_at], ['文件大小', p.size?(p.size/1048576).toFixed(1)+' MB':'—'],
+    ['路径', p.path]
+  ];
+  let h = '<h3>照片记录（photos）</h3><table>';
+  for(const [k,v] of rows){
+    if(v==null || v==='') continue;
+    h += '<tr><td class="k">'+esc(k)+'</td><td class="v">'+esc(v)+'</td></tr>';
+  }
+  h += '</table>';
+  if(d.labels && d.labels.length){
+    const l = d.labels[d.labels.length-1];
+    h += '<h3 style="margin-top:10px">人工标注（labels）</h3><table>'+
+      '<tr><td class="k">结论</td><td class="v">'+esc(l.verdict||'—')+'</td></tr>'+
+      '<tr><td class="k">物种</td><td class="v">'+esc(l.species||'—')+'</td></tr>'+
+      '<tr><td class="k">理由</td><td class="v">'+esc(l.reason||'—')+'</td></tr>'+
+      '<tr><td class="k">标注人</td><td class="v">'+esc(l.by||'—')+'</td></tr>'+
+      '<tr><td class="k">时间</td><td class="v">'+esc(l.at||'—')+'</td></tr></table>';
+  }
+  $('lb_photo').innerHTML = h;
+}
+
+function renderDets(d){
+  const ds = d.detections || [];
+  if(!ds.length){ $('lb_dets').innerHTML = '<h3>检测框（detections）</h3><div style="color:var(--fg4)">无检测记录</div>'; return; }
+  let h = '<h3>检测框（detections）· '+ds.length+' 个</h3><table>';
+  ds.forEach((x,i)=>{
+    h += '<tr><td class="k">#'+(i+1)+'</td><td class="v">'+
+      '置信 '+fmtN(x.conf,3)+' · 长边 '+Math.round(x.box_long||0)+'px · 占比 '+((x.box_frac||0)*100).toFixed(3)+'%'+
+      (x.ok?'':' <span style="color:var(--bad)">(已过滤)</span>')+'</td></tr>';
+  });
+  h += '</table>';
+  $('lb_dets').innerHTML = h;
+}
+
+function renderTools(d){
+  const ts = d.tools || [];
+  if(!ts.length){ $('lb_tools').innerHTML = '<h3>外部工具（tool_measurements）</h3><div style="color:var(--fg4)">无测量记录</div>'; return; }
+  let h = '<h3>外部工具（tool_measurements）</h3>';
+  ts.forEach(x=>{
+    h += '<div class="spbox"><div class="t">'+esc(x.tool)+' · '+(x.version||'')+'</div>';
+    const parts = [];
+    if(x.quality!=null) parts.push('质量 '+fmtN(x.quality,1)+(x.quality_label?' ('+x.quality_label+')':''));
+    if(x.q_eye!=null) parts.push('鸟眼 '+fmtN(x.q_eye,3));
+    if(x.aesthetics!=null) parts.push('美学 '+fmtN(x.aesthetics,1));
+    if(x.species) parts.push('物种 '+x.species+(x.species_p!=null?' '+fmtP(x.species_p):''));
+    if(x.af_point) parts.push('对焦 '+x.af_point);
+    if(x.flight!=null) parts.push('飞版 '+x.flight);
+    h += '<div class="v" style="color:var(--fg)">'+(parts.length?esc(parts.join(' · ')):'<span style="color:var(--fg4)">无有效字段</span>')+'</div>';
+    h += '</div>';
+  });
+  $('lb_tools').innerHTML = h;
+}
+
+function closeLb(){ $('lb').classList.remove('show'); S.cur=-1; }
+function step(d){
+  const n = S.cur + d;
+  if(n < 0 || n >= S.items.length){ toast(d>0?'已是本页最后一张':'已是本页第一张'); return; }
+  openLb(n);
+}
+function toggleKind(){
+  if(S.cur<0) return;
+  S.kind = S.kind==='crop' ? 'full' : 'crop';
+  $('btn_kind').textContent = S.kind==='crop' ? '切全幅' : '切裁切';
+  S.scale = 1; S.tx = 0; S.ty = 0; S.loadedMax = 0;
+  loadBig(2400);
+}
+function zoom(dir){
+  if(S.cur<0) return;
+  if(dir==='fit'){ fitImage(); return; }
+  if(dir==='reset'){ S.tx=0; S.ty=0; applyTransform(); return; }
+  if(dir==='one'){
+    const im=$('lbImg'); if(!im.naturalWidth) return;
+    S.scale = 1; S.tx=0; S.ty=0; applyTransform(); return;
+  }
+  const k = dir==='in' ? 1.25 : 0.8;
+  const ns = Math.min(8, Math.max(0.05, S.scale*k));
+  S.scale = ns;
+  if(ns > 1) upgradeIfNeeded();
+  applyTransform();
+}
+
+async function setVerdict(v){
+  if(S.cur<0) return;
+  const x = S.items[S.cur];
+  const body = {id:x.id, verdict:v, species:x.species_final||x.species_ai||''};
+  const r = await fetch('/api/label', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(body)});
+  if(!r.ok){ toast('保存失败'); return; }
+  x.verdict = v || null;
+  toast(v==='pick'?'已标记入选':v==='reject'?'已标记剔除':v==='unsure'?'已标记存疑':'已清除标注');
+  if(v && S.cur < S.items.length-1) step(1); else closeLb();
+}
+
+/* ---------------- 事件 ---------------- */
+$('lbImg').addEventListener('wheel', e=>{
+  e.preventDefault();
+  const im = $('lbImg'), st = $('lbStage');
+  const rect = st.getBoundingClientRect();
+  const cx = e.clientX - rect.left - rect.width/2;
+  const cy = e.clientY - rect.top - rect.height/2;
+  const k = e.deltaY < 0 ? 1.12 : 0.89;
+  const ns = Math.min(8, Math.max(0.05, S.scale*k));
+  const f = ns / S.scale;
+  S.tx = (S.tx - cx)*f + cx;
+  S.ty = (S.ty - cy)*f + cy;
+  S.scale = ns;
+  if(ns > 1) upgradeIfNeeded();
+  applyTransform();
+}, {passive:false});
+
+const stage = $('lbStage');
+stage.addEventListener('mousedown', e=>{
+  if(e.target.closest('button')) return;
+  S.dragging = true; stage.classList.add('drag');
+  S._x = e.clientX; S._y = e.clientY; S._tx = S.tx; S._ty = S.ty;
+});
+window.addEventListener('mousemove', e=>{
+  if(!S.dragging) return;
+  S.tx = S._tx + (e.clientX - S._x);
+  S.ty = S._ty + (e.clientY - S._y);
+  applyTransform();
+});
+window.addEventListener('mouseup', ()=>{ S.dragging=false; stage.classList.remove('drag'); });
+stage.addEventListener('dblclick', e=>{
+  if(e.target.closest('button')) return;
+  if(S.scale > S.fitScale*1.05){ fitImage(); } else { S.scale = Math.max(1, S.fitScale*2.5); applyTransform(); }
+});
+
+document.addEventListener('keydown', e=>{
+  const tag = (e.target.tagName||'').toLowerCase();
+  if(tag==='input' || tag==='select' || tag==='textarea') return;
+  if(!$('lb').classList.contains('show')){
+    if(e.key==='ArrowRight'){ e.preventDefault(); goPage(S.page+1); }
+    if(e.key==='ArrowLeft'){ e.preventDefault(); goPage(S.page-1); }
+    return;
+  }
+  const k = e.key;
+  if(k==='p'||k==='P'){ e.preventDefault(); setVerdict('pick'); }
+  else if(k==='x'||k==='X'){ e.preventDefault(); setVerdict('reject'); }
+  else if(k==='u'||k==='U'){ e.preventDefault(); setVerdict('unsure'); }
+  else if(k===' '){ e.preventDefault(); toggleKind(); }
+  else if(k==='Escape'){ closeLb(); }
+  else if(k==='ArrowRight'){ e.preventDefault(); step(1); }
+  else if(k==='ArrowLeft'){ e.preventDefault(); step(-1); }
+  else if(k==='+'||k==='='){ e.preventDefault(); zoom('in'); }
+  else if(k==='-'){ e.preventDefault(); zoom('out'); }
+  else if(k==='0'){ e.preventDefault(); zoom('fit'); }
+  else if(k==='1'){ e.preventDefault(); zoom('one'); }
+});
+
+$('lbPrev').onclick = ()=>step(-1);
+$('lbNext').onclick = ()=>step(1);
+$('btn_close').onclick = closeLb;
+$('btn_kind').onclick = toggleKind;
+document.querySelectorAll('#lbZoom button').forEach(b=>b.onclick=()=>zoom(b.dataset.zoom));
+document.querySelectorAll('#lbSide .acts button').forEach(b=>b.onclick=()=>setVerdict(b.dataset.v));
+$('btn_side').onclick = ()=>{ $('side').classList.toggle('hide'); if(S.cur<0) setTimeout(fitImage,60); };
+
+/* 筛选即时生效 */
+['f_status','f_verdict','f_model','f_species','f_has','f_agree','f_shutter','f_online','f_order',
+ 'f_action','f_eye','f_has_pose','f_has_arb','f_arb_vote',
+ 'f_ai_age','f_ai_sex','f_ai_pose','f_ai_habitat','f_ai_quality',
+ 'f_ai_resident','f_ai_protect','f_ai_rarity','f_ai_light','f_ai_comp','f_ai_env']
+  .forEach(id=>$(id).addEventListener('change', ()=>{ if(id==='f_model') fillSpecies(); S.page=1; load(); }));
+['f_date_from','f_date_to','f_score_min','f_score_max','f_conf_min','f_conf_max',
+ 'f_box_min','f_box_max','f_iso_min','f_iso_max','f_group','f_head_min','f_head_max',
+ 'f_arb_conf_min','f_arb_stab_min','f_aesthetic_min','f_bgclean_min']
+  .forEach(id=>$(id).addEventListener('change', ()=>{ S.page=1; load(); }));
+$('f_q').addEventListener('keydown', e=>{ if(e.key==='Enter'){ S.page=1; load(); } });
+$('f_size').addEventListener('change', ()=>{ S.size = parseInt(val('f_size'),10)||60; S.page=1; load(); });
+
+document.querySelectorAll('.chips button').forEach(b=>{
+  b.onclick = ()=>{
+    const d = b.dataset;
+    if(d.days!==undefined){
+      if(d.days==='-1'){ $('f_date_from').value=''; $('f_date_to').value=''; }
+      else {
+        const n = parseInt(d.days,10);
+        const to = new Date(); const from = new Date();
+        from.setDate(from.getDate() - n);
+        $('f_date_from').value = isoDay(from);
+        $('f_date_to').value = isoDay(to);
+      }
+    }
+    if(d.score!==undefined){
+      if(d.score==='-1'){ $('f_score_min').value=''; $('f_score_max').value=''; }
+      else $('f_score_min').value = d.score;
+    }
+    if(d.conf!==undefined){
+      if(d.conf==='-1'){ $('f_conf_min').value=''; $('f_conf_max').value=''; }
+      else $('f_conf_min').value = d.conf;
+    }
+    if(d.box!==undefined){
+      if(d.box==='-1'){ $('f_box_min').value=''; $('f_box_max').value=''; }
+      else $('f_box_min').value = d.box;
+    }
+    if(d.iso!==undefined){
+      if(d.iso==='-1'){ $('f_iso_min').value=''; $('f_iso_max').value=''; }
+      else $('f_iso_min').value = d.iso;
+    }
+    if(d.head!==undefined){
+      if(d.head==='-1'){ $('f_head_min').value=''; $('f_head_max').value=''; }
+      else $('f_head_min').value = d.head;
+    }
+    if(d.arbvote!==undefined){
+      $('f_arb_vote').value = (d.arbvote==='-1' ? '' : d.arbvote);
+    }
+    if(d.arbstab!==undefined){
+      $('f_arb_stab_min').value = d.arbstab;
+    }
+    if(d['has-extra']!==undefined){
+      HAS_EXTRA = (d['has-extra']==='-1' ? '' : d['has-extra']);
+    }
+    if(d['has-extra2']!==undefined){
+      HAS_EXTRA2 = (d['has-extra2']==='-1' ? '' : d['has-extra2']);
+    }
+    if(d.aes!==undefined){
+      $('f_aesthetic_min').value = (d.aes==='-1' ? '' : d.aes);
+    }
+    if(d.aesnorm!==undefined){
+      AESNORM = (d.aesnorm==='-1' ? '' : d.aesnorm);
+    }
+    if(d.bestframe!==undefined){
+      BEST_FRAME = (d.bestframe==='-1' ? '' : d.bestframe);
+    }
+    S.page = 1; load();
+  };
+});
+function isoDay(dt){
+  const p = n => String(n).padStart(2,'0');
+  return dt.getFullYear()+'-'+p(dt.getMonth()+1)+'-'+p(dt.getDate());
+}
+
+$('btn_reset').onclick = ()=>{
+  HAS_EXTRA = ''; HAS_EXTRA2 = ''; AESNORM = ''; BEST_FRAME = '';
+  FILTERS.forEach(id=>{
+    const e = $(id); if(!e) return;
+    if(e.tagName==='INPUT') e.value='';
+    else if(id==='f_status') e.value='bird';
+    else if(id==='f_online') e.value='1';
+    else if(id==='f_size') e.value='60';
+    else if(id==='f_order') e.value='score';
+    else e.selectedIndex = 0;
+  });
+  S.size = 60; S.page = 1; fillSpecies(); load();
+};
+
+$('btn_export').onclick = ()=>{
+  const p = params(); p.set('page',1); p.set('size', 100000);
+  window.open('/api/export?' + p.toString(), '_blank');
+};
+
+/* ---------------- 主题 ---------------- */
+const THEME_KEY = 'birdlib.theme';
+function setTheme(t){
+  if(!['dark','light','gray'].includes(t)) t = 'dark';
+  document.documentElement.setAttribute('data-theme', t === 'dark' ? '' : t);
+  document.querySelectorAll('#theme_box button').forEach(b=>{
+    b.classList.toggle('on', b.dataset.theme === t);
+  });
+  try { localStorage.setItem(THEME_KEY, t); } catch(e){}
+  S.theme = t;
+  // 主题切换后图片自适应尺寸可能变，重算一次
+  if(S.cur >= 0 && $('lb').classList.contains('show')) setTimeout(fitImage, 30);
+}
+
+/* ---------------- 知识库 ---------------- */
+let KN = {items:[], cur:null};
+
+async function openKnow(species){
+  $('know').classList.add('show');
+  if(!KN.items.length){
+    const d = await (await fetch('/api/knowledge')).json();
+    if(!d.ok){
+      $('knowList').innerHTML = '<div class="empty2">'+esc(d.msg||'知识库为空')+'</div>';
+      $('knowDetail').innerHTML = '<div class="empty2">先运行 <code>python knowledge_build.py</code> 建立知识库</div>';
+      return;
+    }
+    KN.items = d.items || [];
+    $('know_sub').textContent = d.n_species + ' 个物种 · ' + d.n_cases + ' 条案例';
+    renderKnowList();
+  }
+  if(species) loadKnowDetail(species);
+  else if(KN.items.length) loadKnowDetail(KN.items[0].species_zh);
+}
+
+function renderKnowList(){
+  const q = (val('know_q')||'').toLowerCase();
+  const list = KN.items.filter(x =>
+    !q || x.species_zh.toLowerCase().includes(q) || (x.scientific||'').toLowerCase().includes(q));
+  if(!list.length){ $('knowList').innerHTML = '<div class="empty2">无匹配</div>'; return; }
+  $('knowList').innerHTML = list.map(x=>{
+    const on = (KN.cur === x.species_zh) ? ' on' : '';
+    return '<div class="ki'+on+'" data-sp="'+esc(x.species_zh)+'">'+
+      '<div class="n">'+esc(x.species_zh)+'</div>'+
+      '<div class="s">'+esc(x.scientific||'')+'</div>'+
+      '<div class="m">'+x.n_cases+' 例 · '+x.n_groups+' 组 · 置信 '+
+        (x.avg_conf!=null?(x.avg_conf*100).toFixed(0)+'%':'—')+
+        (x.avg_stab!=null?' · 自洽 '+(x.avg_stab*100).toFixed(0)+'%':'')+'</div></div>';
+  }).join('');
+}
+
+async function loadKnowDetail(sp){
+  KN.cur = sp;
+  renderKnowList();
+  const d = await (await fetch('/api/knowledge?species='+encodeURIComponent(sp))).json();
+  if(!d.ok){ $('knowDetail').innerHTML = '<div class="empty2">'+esc(d.msg||'无数据')+'</div>'; return; }
+  const it = d.item;
+  let h = '<h2>'+esc(it.species_zh)+'</h2>'+
+    '<div class="sci">'+esc(it.scientific||'')+(it.species_en?' · '+esc(it.species_en):'')+'</div>'+
+    '<div style="color:var(--fg2)">'+it.n_cases+' 条案例 / '+it.n_groups+' 组 · 平均置信 '+
+      (it.avg_conf!=null?(it.avg_conf*100).toFixed(1)+'%':'—')+
+      ' · 平均自洽 '+(it.avg_stab!=null?(it.avg_stab*100).toFixed(0)+'%':'—')+'</div>';
+
+  if(d.features && d.features.length){
+    const mx = Math.max(...d.features.map(f=>f.n));
+    h += '<h3>鉴别要点（按支持次数）</h3>';
+    h += d.features.map(f=>'<div class="frow"><span class="fname">'+esc(f.feature)+'</span>'+
+      '<span class="fbar"><i style="width:'+Math.round(f.n/mx*100)+'%"></i></span>'+
+      '<span class="fn">'+f.n+'×</span></div>').join('');
+  }
+
+  if(it.confusable && it.confusable.length){
+    h += '<h3>易混种（AI 主动列出的备选）</h3><div>'+
+      it.confusable.map(x=>'<span class="pill">'+esc(x.species)+' ×'+x.n+'</span>').join('')+'</div>';
+  }
+
+  if(d.cases && d.cases.length){
+    h += '<h3>案例（'+d.cases.length+' 条，可直接人工核对）</h3>';
+    const vm = {correct:'纠正', confirm:'确认', unsure:'存疑', new:'新增'};
+    h += d.cases.map(c=>{
+      let f = [];
+      try { f = c.features || []; } catch(e){}
+      let al = [];
+      try { al = c.alternatives || []; } catch(e){}
+      return '<div class="case"><div class="ch">'+
+        '<span class="csp">'+esc(c.species_zh)+'</span>'+
+        '<span class="cbadge '+(c.verdict||'')+'">'+esc(vm[c.verdict]||c.verdict||'')+'</span>'+
+        '<span style="color:var(--fg3);font-size:11px">G'+c.group_id+
+        ' · 置信 '+(c.confidence!=null?(c.confidence*100).toFixed(0)+'%':'—')+
+        ' · '+esc((c.created_at||'').slice(0,16))+'</span></div>'+
+        (c.reason?'<div class="creason">'+esc(c.reason)+'</div>':'')+
+        (f.length?'<div class="creason" style="color:var(--fg3)">'+
+          f.map(x=>'<span class="pill">'+esc(x)+'</span>').join('')+'</div>':'')+
+        (al.length?'<div class="cprev">易混：'+al.map(x=>esc(x.species_zh)+' '+
+          ((x.confidence||0)*100).toFixed(0)+'%').join('、')+'</div>':'')+
+        (c.prev_bt&&c.prev_bt!==c.species_zh?'<div class="cprev">原 BirdTrace 判为 '+
+          esc(c.prev_bt)+' → AI 纠正</div>':'')+
+        '</div>';
+    }).join('');
+  }
+  $('knowDetail').innerHTML = h;
+  $('knowDetail').scrollTop = 0;
+}
+
+$('btn_know').onclick = ()=>openKnow();
+$('know_close').onclick = ()=>{ $('know').classList.remove('show'); };
+$('know_q').addEventListener('input', renderKnowList);
+$('know').addEventListener('click', e=>{ if(e.target.id==='know') $('know').classList.remove('show'); });
+// 事件委托：物种列表点击 + 大图里「查看知识库」按钮
+$('knowList').addEventListener('click', e=>{
+  const ki = e.target.closest('.ki');
+  if(ki && ki.dataset.sp) loadKnowDetail(ki.dataset.sp);
+});
+document.addEventListener('click', e=>{
+  const btn = e.target.closest('[data-know]');
+  if(btn && btn.dataset.know) openKnow(btn.dataset.know);
+});
+
+/* ---------------- 物种相册 ---------------- */
+let ALBUM = {items:[], model:''};
+
+async function openAlbum(){
+  $('album').classList.add('show');
+  const model = val('f_model') || 'arb';
+  const d = await (await fetch('/api/species?model='+encodeURIComponent(model))).json();
+  if(!d.ok){ $('albumGrid').innerHTML = '<div class="empty2">无数据</div>'; return; }
+  ALBUM.items = d.items || [];
+  ALBUM.model = d.model;
+  $('album_sub').textContent = d.n_species + ' 个物种 · ' + d.total + ' 张 · 按「'+
+    ({arb:'AI裁决',ens:'融合',bt:'BirdTrace',alt:'373',ai:'b32',l14:'l14',final:'旧结论'}[d.model]||d.model)+'」';
+  renderAlbum();
+}
+
+function renderAlbum(){
+  const q = (val('album_q')||'').toLowerCase();
+  const list = ALBUM.items.filter(x =>
+    !q || x.species.toLowerCase().includes(q) ||
+    (x.sp||'').toLowerCase().includes(q));
+  if(!list.length){ $('albumGrid').innerHTML = '<div class="empty2">无匹配物种</div>'; return; }
+  $('albumGrid').innerHTML = list.map(x=>{
+    const img = x.cover_id
+      ? '<img loading="lazy" src="/thumb/'+x.cover_id+'">'
+      : '<div style="aspect-ratio:4/3;background:var(--imgbg)"></div>';
+    return '<div class="spcard" data-sp="'+esc(x.species)+'">'+img+
+      '<div class="info"><div class="nm">'+esc(x.species)+'</div>'+
+      '<div class="st">'+x.n+' 张 · '+x.g+' 组'+
+        (x.aes?' · 美学'+Math.round(x.aes):'')+'</div>'+
+      '<div class="st">最高分 '+(x.best!=null?Math.round(x.best):'—')+
+        ' · 置信 '+(x.ap!=null?Math.round(x.ap*100)+'%':'—')+'</div></div></div>';
+  }).join('');
+}
+
+$('albumGrid').addEventListener('click', e=>{
+  const card = e.target.closest('.spcard');
+  if(!card || !card.dataset.sp) return;
+  const sp = card.dataset.sp;
+  $('album').classList.remove('show');
+  const sel = $('f_species');
+  const opt = [...sel.options].find(o=>o.value===sp);
+  if(opt){ sel.value = sp; S.page=1; load(); toast('已筛选：'+sp); }
+  else { toast('该物种不在当前模型下拉里，请切换模型'); }
+});
+$('btn_album').onclick = openAlbum;
+$('album_close').onclick = ()=>{ $('album').classList.remove('show'); };
+$('album_q').addEventListener('input', renderAlbum);
+$('album').addEventListener('click', e=>{ if(e.target.id==='album') $('album').classList.remove('show'); });
+
+/* ---------------- 统计报表 ---------------- */
+function rbox(title, arr, total){
+  if(!arr || !arr.length) return '';
+  const mx = Math.max(...arr.map(x=>x[1])) || 1;
+  const sum = total || arr.reduce((a,x)=>a+x[1],0);
+  return '<div class="rbox"><h3>'+esc(title)+'</h3>'+
+    arr.map(([k,n])=>
+      '<div class="rbar"><span class="n">'+esc(k==null?'(空)':k)+'</span>'+
+      '<span class="t"><i style="width:'+Math.round(n/mx*100)+'%"></i></span>'+
+      '<span class="v">'+n+'</span></div>').join('')+'</div>';
+}
+
+async function openReport(){
+  $('report').classList.add('show');
+  $('reportBody').innerHTML = '<div class="empty2">加载中…</div>';
+  const d = await (await fetch('/api/report')).json();
+  const s = d.summary || {};
+  $('report_sub').textContent = s.bird + ' 张有鸟 · ' + s.species + ' 物种 · ' + s.groups + ' 组';
+  let h = '<div class="rsum">';
+  const tiles = [
+    ['照片总数', s.total], ['在线', s.online], ['有鸟', s.bird],
+    ['连拍组', s.groups], ['物种数', s.species],
+    ['AI 裁决组', s.arb_groups], ['七维判断', s.n_extra],
+    ['生态美学', s.n_extra2], ['知识物种', s.n_knowledge],
+  ];
+  for(const [l,v] of tiles){
+    h += '<div class="k"><div class="v">'+(v==null?'—':v)+'</div><div class="l">'+esc(l)+'</div></div>';
+  }
+  h += '</div><div class="rgrid">';
+  h += rbox('物种 Top30', d.species, s.bird);
+  h += rbox('保护级别', d.protect);
+  h += rbox('居留型', d.resident);
+  h += rbox('少见度', d.rarity);
+  h += rbox('年龄', d.age);
+  h += rbox('性别', d.sex);
+  h += rbox('姿态', d.pose);
+  h += rbox('生境', d.habitat);
+  h += rbox('可辨识度', d.quality);
+  h += rbox('光线', d.light);
+  h += rbox('构图', d.comp);
+  h += rbox('环境', d.env);
+  h += rbox('羽色类别', d.plumage_cat);
+  h += rbox('动作（飞版）', d.action);
+  h += rbox('综合分分布', d.score_hist);
+  h += rbox('美学分分布', d.aesthetic_hist);
+  h += '</div>';
+  $('reportBody').innerHTML = h;
+}
+$('btn_report').onclick = openReport;
+$('report_close').onclick = ()=>{ $('report').classList.remove('show'); };
+$('report').addEventListener('click', e=>{ if(e.target.id==='report') $('report').classList.remove('show'); });
+
+/* ---------------- 启动 ---------------- */
+(async ()=>{
+  let saved = 'dark';
+  try { saved = localStorage.getItem(THEME_KEY) || 'dark'; } catch(e){}
+  setTheme(saved);
+  document.querySelectorAll('#theme_box button').forEach(b=>{
+    b.onclick = () => setTheme(b.dataset.theme);
+  });
+  const m = await (await fetch('/api/meta')).json();
+  S.meta = m;
+  $('dbinfo').innerHTML = esc(m.db) + ' · 库内 ' + m.total_all + ' 张 · 有鸟 ' + m.total_bird +
+    ' 张 · ' + m.n_dates + ' 个拍摄日<br>AI 裁决 ' + (m.n_arb_grp||0) + ' 组 / ' + (m.n_arb||0) +
+    ' 张 · 七维 ' + (m.n_extra||0) + ' · 生态美学 ' + (m.n_extra2||0) +
+    (m.aes_avg!=null ? ' (均分'+m.aes_avg+')' : '');
+  fillSpecies();
+  const t = new Date();
+  $('f_date_from').value = isoDay(new Date(t.getTime() - 2*86400000));
+  $('f_date_to').value = isoDay(t);
+  S.size = 60;
+  load();
+})();

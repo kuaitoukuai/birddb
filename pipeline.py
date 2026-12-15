@@ -76,7 +76,15 @@ STEPS = [
 
     ("ai_arbitrate", "L5", "AI 连拍组裁决（物种）",
      ["ai_arbitrate.py", "--jobs", "{ai_jobs}", "--samples", "{samples}"],
-     "SELECT COUNT(DISTINCT group_id) FROM photos WHERE status='bird' AND group_id IS NOT NULL AND IFNULL(species_ai2,'')=''"),
+     # 修复（P1-6/B1）：原来只看 photos.species_ai2 是否为空，
+     # 但 G5 那种「仲裁 ok=1 却 species_zh=NULL」的组会永远算未完成。
+     # 现在改为「还没有成功仲裁记录的组数」，与 ai_arbitrate 的 pick_groups 口径一致。
+     """SELECT COUNT(DISTINCT p.group_id) FROM photos p
+        WHERE p.status='bird' AND p.group_id IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM bird_arbitration b
+            WHERE b.group_id=p.group_id AND b.ok=1 AND IFNULL(b.species_zh,'')<>''
+          )"""),
 
     ("ai_extra", "L6", "AI 七维判断（年龄/性别/姿态/生境/羽色/行为/可辨识度）",
      ["ai_extra.py", "--jobs", "{ai_jobs}", "--group-images", "3"],
@@ -124,6 +132,9 @@ def build_cmd(step, a):
     if a.limit and key not in ("scan", "group", "score", "ensemble", "knowledge"):
         # 这些脚本支持 --limit
         cmd += ["--limit", str(a.limit)]
+    # 只重试失败项：把开关透传给支持它的 AI 脚本
+    if getattr(a, "retry_failed", False) and key in ("ai_arbitrate",):
+        cmd += ["--retry-failed"]
     return cmd
 
 
@@ -167,6 +178,41 @@ def cmd_status(a):
     print("剩 %d 项待处理（跨步骤求和，仅参考）" % total_left)
     if total_left:
         print("\n继续跑：python pipeline.py run")
+
+
+def cmd_failures(a):
+    """看哪些项失败过（读 ai_failures 表）"""
+    if not os.path.isfile(DB):
+        print("数据库不存在")
+        return
+    try:
+        c = con()
+        c.execute("""CREATE TABLE IF NOT EXISTS ai_failures(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, photo_id INTEGER, group_id INTEGER,
+            step TEXT, prompt_ver TEXT, model TEXT, err TEXT, attempts INTEGER,
+            created_at TEXT)""")
+        c.commit()
+        rows = list(c.execute("""SELECT step, COUNT(*) n, COUNT(DISTINCT photo_id) p
+                                 FROM ai_failures GROUP BY step ORDER BY n DESC"""))
+        if not rows:
+            print("✓ 没有失败记录")
+            c.close()
+            return
+        print("=" * 62)
+        print("%-24s %8s %8s" % ("步骤", "记录数", "涉及照片"))
+        print("=" * 62)
+        for r in rows:
+            print("%-24s %8d %8d" % (r[0], r[1], r[2]))
+        print("=" * 62)
+        print("\n最近 10 条：")
+        for r in c.execute("""SELECT step,photo_id,group_id,err,attempts,created_at
+                              FROM ai_failures ORDER BY id DESC LIMIT 10"""):
+            print("  %-20s #%-6s G%-5s %-38s x%s %s"
+                  % (r[0], r[1], r[2] or "-", (r[3] or "")[:38], r[4], r[5]))
+        print("\n重试：python pipeline.py run --retry-failed")
+        c.close()
+    except sqlite3.Error as e:
+        print("读取失败：%s" % e)
 
 
 def cmd_run(a):
@@ -231,7 +277,12 @@ def main():
     p.add_argument("--scan", default="", help="扫描源目录（默认 I:/DCIM）")
     p.add_argument("--from", dest="start", default="", help="从某步开始")
     p.add_argument("--only", default="", help="all 或 ai 或 model 或单步名")
+    p.add_argument("--retry-failed", action="store_true",
+                   help="只重试历史上失败的项（读 ai_failures 表）")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("failures", help="看失败记录", parents=[common])
+    p.set_defaults(func=cmd_failures)
 
     a = ap.parse_args()
     a.func(a)

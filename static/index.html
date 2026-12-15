@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>鸟片库 · 查看器</title>
+<link rel="stylesheet" href="/static/app.css"></head><body>
+
+<div id="app">
+  <aside id="side">
+    <div class="head">
+      <h1>鸟片库 <span style="color:var(--acc)">v__VER__</span></h1>
+      <div class="sub" id="dbinfo">__DB__</div>
+    </div>
+    <div class="body">
+      <div class="grp"><label>状态</label>
+        <select id="f_status">
+          <option value="bird">有鸟</option>
+          <option value="">全部</option>
+          <option value="nobird">无鸟</option>
+          <option value="pending">待处理</option>
+          <option value="failed">失败</option>
+        </select>
+      </div>
+
+      <div class="grp"><label>人工标注</label>
+        <select id="f_verdict">
+          <option value="">全部</option>
+          <option value="none">未标注</option>
+          <option value="pick">已入选</option>
+          <option value="reject">已剔除</option>
+          <option value="unsure">存疑</option>
+        </select>
+      </div>
+
+      <div class="grp"><label>日期</label>
+        <div class="row"><input type="date" id="f_date_from"><span class="sep">→</span><input type="date" id="f_date_to"></div>
+        <div class="chips">
+          <button data-days="0">今天</button>
+          <button data-days="2">近3天</button>
+          <button data-days="7">近7天</button>
+          <button data-days="-1">清空</button>
+        </div>
+      </div>
+
+      <div class="grp"><label>综合分</label>
+        <div class="row"><input type="number" id="f_score_min" placeholder="最低" min="0" max="100">
+          <span class="sep">→</span><input type="number" id="f_score_max" placeholder="最高" min="0" max="100"></div>
+        <div class="chips">
+          <button data-score="80">≥80</button><button data-score="60">≥60</button>
+          <button data-score="40">≥40</button><button data-score="-1">清空</button>
+        </div>
+      </div>
+
+      <div class="grp"><label>物种模型</label>
+        <select id="f_model">
+          <option value="arb">AI 连拍裁决（最准·推荐）</option>
+          <option value="ens">融合结论</option>
+          <option value="bt">BirdTrace（10480类）</option>
+          <option value="alt">firefly373（373类）</option>
+          <option value="ai">CLIP-b32（旧·60类）</option>
+          <option value="l14">CLIP-l14（旧·60类）</option>
+          <option value="final">旧最终结论</option>
+        </select>
+      </div>
+
+      <div class="grp"><label>AI 裁决</label>
+        <select id="f_has_arb">
+          <option value="">不限</option>
+          <option value="1">已裁决</option>
+          <option value="0">未裁决</option>
+        </select>
+        <div style="margin-top:5px">
+          <select id="f_arb_vote">
+            <option value="">全部结论</option>
+            <option value="correct">AI 纠正了原模型</option>
+            <option value="confirm">AI 确认原模型</option>
+            <option value="unsure">AI 存疑</option>
+            <option value="new">AI 新增</option>
+          </select>
+        </div>
+        <div class="row" style="margin-top:5px">
+          <input type="number" id="f_arb_conf_min" placeholder="置信≥" step="0.05" min="0" max="1">
+          <span class="sep">·</span>
+          <input type="number" id="f_arb_stab_min" placeholder="自洽≥" step="0.05" min="0" max="1">
+        </div>
+        <div class="chips">
+          <button data-arbvote="correct">只看纠正</button>
+          <button data-arbstab="0.67">自洽≥0.67</button>
+          <button data-arbvote="-1">清空</button>
+        </div>
+      </div>
+
+      <div class="grp"><label>物种</label>
+        <select id="f_species"><option value="">全部物种</option></select>
+      </div>
+
+      <div class="grp"><label>模型置信度</label>
+        <div class="row"><input type="number" id="f_conf_min" placeholder="最低" step="0.05" min="0" max="1">
+          <span class="sep">→</span><input type="number" id="f_conf_max" placeholder="最高" step="0.05" min="0" max="1"></div>
+        <div class="chips">
+          <button data-conf="0.8">≥0.8</button><button data-conf="0.5">≥0.5</button>
+          <button data-conf="-1">清空</button>
+        </div>
+      </div>
+
+      <div class="grp"><label>模型覆盖</label>
+        <select id="f_has">
+          <option value="">不限</option>
+          <option value="bt_alt">BirdTrace + 373 都有</option>
+          <option value="bt">有 BirdTrace 结果</option>
+          <option value="alt">有 373 结果</option>
+          <option value="l14">有 l14 结果</option>
+          <option value="any2">≥2 个模型有结果</option>
+        </select>
+      </div>
+
+      <div class="grp"><label>模型一致性</label>
+        <select id="f_agree">
+          <option value="">不限</option>
+          <option value="arb_diff_ens">AI 与融合不一致</option>
+          <option value="arb_same_ens">AI 与融合一致</option>
+          <option value="agree">BirdTrace 与 373 一致</option>
+          <option value="disagree">BirdTrace 与 373 不一致</option>
+          <option value="bt_vs_b32_same">BirdTrace 与 b32 一致</option>
+          <option value="bt_vs_b32_diff">BirdTrace 与 b32 不一致</option>
+          <option value="diff_final">与旧最终结论不一致</option>
+        </select>
+      </div>
+
+      <div class="grp"><label>AI 额外判断</label>
+        <select id="f_ai_age">
+          <option value="">年龄·不限</option>
+          <option value="成鸟">成鸟</option>
+          <option value="亚成鸟">亚成鸟</option>
+          <option value="幼鸟">幼鸟</option>
+          <option value="雏鸟">雏鸟</option>
+        </select>
+        <div style="margin-top:5px">
+          <select id="f_ai_sex">
+            <option value="">性别·不限</option>
+            <option value="雄">雄</option>
+            <option value="雌">雌</option>
+          </select>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_pose">
+            <option value="">姿态·不限</option>
+            <option value="侧面">侧面</option>
+            <option value="正面">正面</option>
+            <option value="背面">背面</option>
+            <option value="飞行">飞行</option>
+            <option value="觅食">觅食</option>
+            <option value="理羽">理羽</option>
+            <option value="鸣叫">鸣叫</option>
+            <option value="静立">静立</option>
+          </select>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_habitat">
+            <option value="">生境·不限</option>
+            <option value="芦苇丛">芦苇丛</option>
+            <option value="水面">水面</option>
+            <option value="树枝">树枝</option>
+            <option value="草地">草地</option>
+            <option value="泥滩">泥滩</option>
+            <option value="荷叶">荷叶</option>
+            <option value="空中">空中</option>
+            <option value="灌木">灌木</option>
+          </select>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_quality">
+            <option value="">可辨识度·不限</option>
+            <option value="优">优（喙眼清晰）</option>
+            <option value="良">良</option>
+            <option value="中">中</option>
+            <option value="差">差</option>
+          </select>
+        </div>
+        <div class="chips" style="margin-top:5px">
+          <button data-has-extra="1">已判断</button>
+          <button data-has-extra="0">未判断</button>
+          <button data-has-extra="-1">清空</button>
+        </div>
+      </div>
+
+      <div class="grp"><label>生态属性</label>
+        <select id="f_ai_resident">
+          <option value="">居留型·不限</option>
+          <option value="留鸟">留鸟</option>
+          <option value="夏候鸟">夏候鸟</option>
+          <option value="冬候鸟">冬候鸟</option>
+          <option value="旅鸟">旅鸟</option>
+          <option value="迷鸟">迷鸟</option>
+        </select>
+        <div style="margin-top:5px">
+          <select id="f_ai_protect">
+            <option value="">保护级别·不限</option>
+            <option value="国家一级">国家一级</option>
+            <option value="国家二级">国家二级</option>
+            <option value="三有名录">三有名录</option>
+            <option value="无">无</option>
+          </select>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_rarity">
+            <option value="">少见度·不限</option>
+            <option value="常见">常见</option>
+            <option value="一般">一般</option>
+            <option value="少见">少见</option>
+            <option value="罕见">罕见</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grp"><label>摄影美学</label>
+        <div class="row">
+          <input type="number" id="f_aesthetic_min" placeholder="美学≥" min="0" max="100">
+          <span class="sep">·</span>
+          <input type="number" id="f_bgclean_min" placeholder="背景净≥" step="0.1" min="0" max="1">
+        </div>
+        <div class="chips">
+          <button data-aesnorm="95">Top 5%</button>
+          <button data-aesnorm="90">Top 10%</button>
+          <button data-aesnorm="80">Top 20%</button>
+          <button data-bestframe="1">组内最佳帧</button>
+          <button data-aesnorm="-1">清空</button>
+        </div>
+        <div class="chips" style="margin-top:5px">
+          <button data-aes="85">原始≥85</button><button data-aes="70">原始≥70</button>
+          <button data-aes="-1">清空原始</button>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_light">
+            <option value="">光线·不限</option>
+            <option value="顺光">顺光</option>
+            <option value="侧光">侧光</option>
+            <option value="逆光">逆光</option>
+            <option value="顶光">顶光</option>
+            <option value="阴天">阴天</option>
+            <option value="弱光">弱光</option>
+          </select>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_comp">
+            <option value="">构图·不限</option>
+            <option value="居中">居中</option>
+            <option value="黄金分割">黄金分割</option>
+            <option value="留白充分">留白充分</option>
+            <option value="太满">太满</option>
+            <option value="被裁切">被裁切</option>
+          </select>
+        </div>
+        <div style="margin-top:5px">
+          <select id="f_ai_env">
+            <option value="">环境·不限</option>
+            <option value="纯背景">纯背景</option>
+            <option value="杂乱背景">杂乱背景</option>
+            <option value="有水">有水</option>
+            <option value="有植被">有植被</option>
+            <option value="有建筑">有建筑</option>
+            <option value="人工设施">人工设施</option>
+          </select>
+        </div>
+        <div class="chips" style="margin-top:5px">
+          <button data-has-extra2="1">已判生态/美学</button>
+          <button data-has-extra2="0">未判</button>
+        </div>
+      </div>
+
+      <div class="grp"><label>动作 / 姿态</label>
+        <select id="f_action">
+          <option value="">不限</option>
+          <option value="飞行">飞行（飞版）</option>
+          <option value="停歇">停歇（站版）</option>
+        </select>
+      </div>
+
+      <div class="grp"><label>鸟眼可见</label>
+        <select id="f_eye">
+          <option value="">不限</option>
+          <option value="both">双眼都可见（好片）</option>
+          <option value="one">只有一只眼</option>
+          <option value="none">双眼都不可见</option>
+          <option value="any">至少一只眼</option>
+        </select>
+      </div>
+
+      <div class="grp"><label>头部锐度（0-1000）</label>
+        <div class="row"><input type="number" id="f_head_min" placeholder="最低" min="0" max="1000">
+          <span class="sep">→</span><input type="number" id="f_head_max" placeholder="最高" min="0" max="1000"></div>
+        <div class="chips">
+          <button data-head="300">≥300</button><button data-head="200">≥200</button>
+          <button data-head="100">≥100</button><button data-head="-1">清空</button>
+        </div>
+      </div>
+
+      <div class="grp"><label>姿态数据</label>
+        <select id="f_has_pose">
+          <option value="">不限</option>
+          <option value="1">已跑鸟眼/动作</option>
+          <option value="0">未跑</option>
+        </select>
+      </div>
+
+      <div class="grp"><label>鸟框大小（px）</label>
+        <div class="row"><input type="number" id="f_box_min" placeholder="最低" min="0">
+          <span class="sep">→</span><input type="number" id="f_box_max" placeholder="最高" min="0"></div>
+        <div class="chips"><button data-box="300">≥300</button><button data-box="600">≥600</button>
+          <button data-box="-1">清空</button></div>
+      </div>
+
+      <div class="grp"><label>ISO</label>
+        <div class="row"><input type="number" id="f_iso_min" placeholder="最低">
+          <span class="sep">→</span><input type="number" id="f_iso_max" placeholder="最高"></div>
+        <div class="chips"><button data-iso="6400">≥6400</button><button data-iso="3200">≥3200</button>
+          <button data-iso="-1">清空</button></div>
+      </div>
+
+      <div class="grp"><label>快门（不慢于）</label>
+        <select id="f_shutter">
+          <option value="">不限</option>
+          <option value="0.0005">1/2000 及更快</option>
+          <option value="0.001">1/1000 及更快</option>
+          <option value="0.002">1/500 及更快</option>
+          <option value="0.004">1/250 及更快</option>
+          <option value="0.01">1/100 及更快</option>
+        </select>
+      </div>
+
+      <div class="grp"><label>连拍组号</label>
+        <div class="row"><input type="number" id="f_group" placeholder="如 330"></div>
+      </div>
+
+      <div class="grp"><label>关键词</label>
+        <div class="row"><input id="f_q" placeholder="文件名 / 物种 / 备注"></div>
+      </div>
+
+      <div class="grp"><label>在线状态</label>
+        <select id="f_online">
+          <option value="1">仅在线文件</option>
+          <option value="">含失效记录</option>
+          <option value="0">仅失效记录</option>
+        </select>
+      </div>
+
+      <div class="grp" style="margin-top:16px">
+        <button id="btn_reset" style="width:100%">重置全部筛选</button>
+      </div>
+    </div>
+  </aside>
+
+  <main id="main">
+    <div id="top">
+      <button id="btn_side" title="收起/展开筛选">☰ 筛选</button>
+      <div class="themes" id="theme_box">
+        <button data-theme="dark" class="on" title="深色背景（默认）">🌙 暗</button>
+        <button data-theme="light" title="浅色背景，看片更接近印刷效果">☀ 亮</button>
+        <button data-theme="gray" title="中性灰背景，减少明暗干扰判断">◐ 灰</button>
+      </div>
+      <select id="f_order">
+        <option value="score">按分数 ↓</option>
+        <option value="time">按时间 ↓</option>
+        <option value="time_asc">按时间 ↑</option>
+        <option value="group">按组号</option>
+        <option value="box">按鸟框大小</option>
+        <option value="conf">按融合置信度</option>
+        <option value="arbconf">按 AI 置信度</option>
+        <option value="arbstab">按 AI 自洽率</option>
+        <option value="bdconf">按 birder 置信度</option>
+        <option value="btconf">按 BirdTrace 置信度</option>
+        <option value="aes">按美学分（原始）</option>
+        <option value="aesnorm">按美学分（归一化）</option>
+        <option value="bgclean">按背景净度</option>
+        <option value="head">按头部锐度</option>
+        <option value="iso">按 ISO</option>
+        <option value="name">按文件名</option>
+      </select>
+      <select id="f_size">
+        <option value="48">48/页</option>
+        <option value="60" selected>60/页</option>
+        <option value="120">120/页</option>
+        <option value="240">240/页</option>
+      </select>
+      <button id="btn_export" title="把当前筛选结果导出 CSV">导出筛选结果</button>
+      <button id="btn_know" title="查看鸟类识别知识库（AI 裁决沉淀的鉴别要点）">📚 知识库</button>
+      <button id="btn_album" title="按物种浏览：每个物种一张封面 + 统计">🖼 物种相册</button>
+      <button id="btn_report" title="全库统计报表：生态/美学/分布">📊 报表</button>
+      <span class="stat" id="stat"></span>
+    </div>
+    <div id="content"><div class="grid" id="grid"></div><div id="pager"></div></div>
+  </main>
+</div>
+
+<div id="lb">
+  <div id="lbStage">
+    <div id="lbBar">
+      <span class="nm" id="lb_name">—</span>
+      <span class="dim" id="lb_dim"></span>
+      <span style="flex:1"></span>
+      <button id="btn_kind">切全幅</button>
+      <button id="btn_close">关闭 ✕</button>
+    </div>
+    <button id="lbPrev" class="lbNav" title="上一张 (←)">‹</button>
+    <button id="lbNext" class="lbNav" title="下一张 (→)">›</button>
+    <img id="lbImg" alt="">
+    <div id="lbZoom">
+      <button data-zoom="out">－</button>
+      <span class="lv" id="lb_lv">100%</span>
+      <button data-zoom="in">＋</button>
+      <button data-zoom="fit">适应</button>
+      <button data-zoom="one">1:1</button>
+      <button data-zoom="reset">居中</button>
+    </div>
+  </div>
+  <div id="lbSide">
+    <div class="sec" id="lb_species"></div>
+    <div class="sec" id="lb_photo"></div>
+    <div class="sec" id="lb_dets"></div>
+    <div class="sec" id="lb_tools"></div>
+    <div class="acts">
+      <button class="pick" data-v="pick">P 入选</button>
+      <button class="reject" data-v="reject">X 剔除</button>
+      <button class="unsure" data-v="unsure">U 存疑</button>
+      <button data-v="">清除</button>
+    </div>
+  </div>
+</div>
+<div id="know">
+  <div id="knowBox">
+    <div id="knowBar">
+      <span class="nm">📚 鸟类识别知识库</span>
+      <span class="dim" id="know_sub"></span>
+      <span style="flex:1"></span>
+      <input id="know_q" placeholder="搜索物种" style="width:140px">
+      <button id="know_close">关闭 ✕</button>
+    </div>
+    <div id="knowBody">
+      <div id="knowList"></div>
+      <div id="knowDetail"></div>
+    </div>
+  </div>
+</div>
+<div id="album">
+  <div id="albumBox">
+    <div id="albumBar">
+      <span class="nm">🖼 物种相册</span>
+      <span class="dim" id="album_sub"></span>
+      <span style="flex:1"></span>
+      <input id="album_q" placeholder="搜索物种" style="width:150px">
+      <button id="album_close">关闭 ✕</button>
+    </div>
+    <div id="albumBody"><div id="albumGrid"></div></div>
+  </div>
+</div>
+<div id="report">
+  <div id="reportBox">
+    <div id="reportBar">
+      <span class="nm">📊 统计报表</span>
+      <span class="dim" id="report_sub"></span>
+      <span style="flex:1"></span>
+      <button id="report_close">关闭 ✕</button>
+    </div>
+    <div id="reportBody"></div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script src="/static/app.js"></script></body></html>

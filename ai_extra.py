@@ -78,68 +78,44 @@ SYS = (
 
 
 def load_model_cfg(prefer="deepseek-flash"):
-    if not os.path.isfile(MODELS_JSON):
-        raise SystemExit("找不到 %s" % MODELS_JSON)
-    arr = json.load(open(MODELS_JSON, encoding="utf-8"))
-    cands = [x for x in arr if x.get("supportsImages") and x.get("apiKey") and x.get("url")]
-    if not cands:
-        raise SystemExit("models.json 里没有支持图片的模型")
-    for x in cands:
-        if x.get("id") == prefer:
-            return x
-    return cands[0]
+    """走公共模块（统一入口，便于以后换模型/加备用）"""
+    import ai_common as AC
+    return AC.load_model_cfg(prefer)
 
 
 def crop_b64(row, size=IMG_SIZE, pad=IMG_PAD):
-    import cv2
-    import birddb
-    img = birddb.load_preview(row["path"], row["ext"] or "")
-    if img is None:
-        return None
-    h, w = img.shape[:2]
-    try:
-        x1, y1, x2, y2 = [float(v) for v in json.loads(row["box"])]
-    except Exception:
-        return None
-    sx, sy = w / float(row["W"] or w), h / float(row["H"] or h)
-    x1, y1, x2, y2 = x1 * sx, y1 * sy, x2 * sx, y2 * sy
-    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-    side = max(int(max(x2 - x1, y2 - y1) * (1 + 2 * pad)), 64)
-    X1 = max(0, min(int(cx - side / 2), w - side)) if w > side else 0
-    Y1 = max(0, min(int(cy - side / 2), h - side)) if h > side else 0
-    sub = img[Y1:min(h, Y1 + side), X1:min(w, X1 + side)]
-    if sub.size == 0:
-        return None
-    sub = cv2.resize(sub, (size, size), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", sub, [cv2.IMWRITE_JPEG_QUALITY, 88])
-    return base64.b64encode(buf.tobytes()).decode() if ok else None
+    """走公共模块：带磁盘解码缓存（P1-1）"""
+    import ai_common as AC
+    b64, _err = AC.bbox_jpeg_b64(row, size=size, pad=pad)
+    return b64
+
+
+def crop_b64_ex(row, size=IMG_SIZE, pad=IMG_PAD):
+    """返回 (b64, err)，用于区分「文件读不了」与「裁剪失败」"""
+    import ai_common as AC
+    return AC.bbox_jpeg_b64(row, size=size, pad=pad)
 
 
 def call(cfg, b64_list, species_hint=""):
-    """b64_list[0] 是主图（判姿态/生境/可辨识度），其余是辅助图（判年龄性别）"""
+    """b64_list[0] 是主图（判姿态/生境/可辨识度），其余是辅助图（判年龄性别）
+
+    v1.2.0：改走 ai_common.call_vision —— 带重试退避 + 截断识别。
+    """
+    import ai_common as AC
     txt = "这个物种已被判定为：%s。\n" % species_hint if species_hint else ""
-    txt += "共 %d 张照片，同一只鸟。请综合判断年龄与性别，并对第 1 张判姿态/生境/行为/可辨识度。" % len(b64_list)
-    content = [{"type": "text", "text": txt}]
-    for i, b in enumerate(b64_list):
-        if len(b64_list) > 1:
-            content.append({"type": "text", "text": "第 %d 张%s" % (i + 1, "（主图）" if i == 0 else "")})
-        content.append({"type": "image_url",
-                        "image_url": {"url": "data:image/jpeg;base64," + b}})
-    body = {"model": cfg.get("id") or "deepseek-flash",
-            "messages": [{"role": "system", "content": SYS},
-                         {"role": "user", "content": content}],
-            "max_tokens": MAX_TOKENS, "temperature": 0.1}
-    t0 = time.time()
-    req = urllib.request.Request(cfg["url"], data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json",
-                                          "Authorization": "Bearer " + cfg["apiKey"]})
-    with urllib.request.urlopen(req, timeout=300) as r:
-        out = json.loads(r.read().decode())
-    el = int((time.time() - t0) * 1000)
-    u = out.get("usage") or {}
-    txt2 = (out["choices"][0]["message"].get("content") or "").strip()
-    return parse_json(txt2), {"ms": el, "in": u.get("prompt_tokens"), "out": u.get("completion_tokens"),
-                              "raw": txt2}
+    txt += ("共 %d 张照片，同一只鸟。请综合判断年龄与性别，"
+            "并对第 1 张判姿态/生境/行为/可辨识度。" % len(b64_list))
+    # 多图时给每张加序号说明，帮助 AI 引用「第几张」
+    if len(b64_list) > 1:
+        parts = []
+        for i in range(len(b64_list)):
+            parts.append("第 %d 张%s" % (i + 1, "（主图）" if i == 0 else ""))
+        txt += "\n" + "、".join(parts)
+    r = AC.call_vision(cfg, SYS, b64_list, txt,
+                       max_tokens=MAX_TOKENS, timeout=300, tag="extra")
+    meta = r["meta"]
+    meta["no_content"] = not (r["content"] or "").strip()
+    return r["data"], meta
 
 
 def parse_json(txt):
@@ -184,13 +160,20 @@ QUALS = ["优", "良", "中", "差"]
 
 def process(con, cfg, row, args, stat, lock, siblings=None):
     """row 是主图；siblings 是同组其它帧（用来多角度判年龄/性别）"""
-    try:
-        b0 = crop_b64(row)
-    except Exception:
-        b0 = None
+    b0, cerr = crop_b64_ex(row)
     if not b0:
         with lock:
             stat["no_img"] += 1
+            key = (cerr or "unknown").split(":")[0]
+            stat.setdefault("img_err", {})
+            stat["img_err"][key] = stat["img_err"].get(key, 0) + 1
+        # 不静默丢弃：记入失败表，供 --retry-failed 使用
+        try:
+            import ai_common as AC
+            AC.note_failure(args.db, row["id"], "ai_extra_crop", cerr or "unknown",
+                            PROMPT_VER, cfg.get("id"), 0, row.get("group_id"))
+        except Exception:
+            pass
         return
 
     # 多图：主图 + 同组辅助图（去重、限制数量）
@@ -201,10 +184,7 @@ def process(con, cfg, row, args, stat, lock, siblings=None):
                 break
             if s["id"] == row["id"]:
                 continue
-            try:
-                sb = crop_b64(s)
-            except Exception:
-                sb = None
+            sb, _serr = crop_b64_ex(s)
             if sb:
                 b64_list.append(sb)
 
@@ -217,11 +197,25 @@ def process(con, cfg, row, args, stat, lock, siblings=None):
         with lock:
             stat["fail"] += 1
         print("  %-14s 失败 %s" % (row["name"], str(e)[:80]), flush=True)
+        try:
+            import ai_common as AC
+            AC.note_failure(args.db, row["id"], "ai_extra",
+                            "%s: %s" % (type(e).__name__, str(e)[:150]),
+                            PROMPT_VER, cfg.get("id"), 0, row.get("group_id"))
+        except Exception:
+            pass
         return
     if not d:
         with lock:
             stat["no_json"] += 1
         print("  %-14s JSON 失败 %s" % (row["name"], (meta.get("raw") or "")[:60]), flush=True)
+        try:
+            import ai_common as AC
+            AC.note_failure(args.db, row["id"], "ai_extra",
+                            (meta.get("err") or "no_json"), PROMPT_VER,
+                            cfg.get("id"), meta.get("attempts") or 0, row.get("group_id"))
+        except Exception:
+            pass
         return
 
     def fnum(k):
@@ -240,14 +234,18 @@ def process(con, cfg, row, args, stat, lock, siblings=None):
     con.execute("""UPDATE photos SET ai_age=?,ai_age_conf=?,ai_sex=?,ai_sex_conf=?,
                    ai_pose=?,ai_habitat=?,ai_plumage=?,ai_behavior=?,
                    ai_quality=?,ai_quality_reason=?,ai_extra_at=?,
-                   ai_age_sex_reason=?,ai_extra_imgs=? WHERE id=?""",
+                   ai_age_sex_reason=?,ai_extra_imgs=?,ai_extra_ver=? WHERE id=?""",
                 (age, fnum("age_conf"), sex, fnum("sex_conf"), pose, hab,
                  (d.get("plumage") or "")[:80], (d.get("behavior") or "")[:60],
                  qual, (d.get("quality_reason") or "")[:80], now,
-                 (d.get("age_sex_reason") or "")[:100], len(b64_list), row["id"]))
+                 (d.get("age_sex_reason") or "")[:100], len(b64_list),
+                 PROMPT_VER, row["id"]))
 
     # 年龄/性别是「这只鸟」的属性，回填到同组其它帧（只补空，不覆盖）
-    if args.group_images > 1 and age != "不确定" or (sex in ("雄", "雌")):
+    # 修复（B2）：原来写的是 `if args.group_images > 1 and age != "不确定" or (sex in (...))`，
+    # Python 中 and 优先级高于 or，等价于 `A and B or C`，导致 --group-images 1
+    # 单图模式下只要 sex 是雄/雌就会触发组级回填，把不可靠的性别扩散到整组。
+    if args.group_images > 1 and (age != "不确定" or sex in ("雄", "雌")):
         gid = row.get("group_id")
         if gid:
             con.execute("""UPDATE photos SET ai_age=COALESCE(ai_age,?), ai_age_conf=COALESCE(ai_age_conf,?),
@@ -264,7 +262,7 @@ def process(con, cfg, row, args, stat, lock, siblings=None):
         if sex in ("雄", "雌"):
             stat["sex_known"] = stat.get("sex_known", 0) + 1
     print("  %-14s %d图 %s/%s/%s/%s/%s %dms" % (
-        row["name"], len(b64_list), age, sex, pose, hab, qual, meta.get("ms") or 0), flush=True)
+        row["name"], len(b64_list), age, sex, pose, hab, qual, meta.get("latency_ms") or 0), flush=True)
 
 
 def worker(db, cfg, chunk, args, stat, lock, sib_map):
@@ -303,7 +301,8 @@ def main():
     need = {"ai_age": "TEXT", "ai_age_conf": "REAL", "ai_sex": "TEXT", "ai_sex_conf": "REAL",
             "ai_pose": "TEXT", "ai_habitat": "TEXT", "ai_plumage": "TEXT", "ai_behavior": "TEXT",
             "ai_quality": "TEXT", "ai_quality_reason": "TEXT", "ai_extra_at": "TEXT",
-            "ai_age_sex_reason": "TEXT", "ai_extra_imgs": "INTEGER"}
+            "ai_age_sex_reason": "TEXT", "ai_extra_imgs": "INTEGER",
+            "ai_extra_ver": "TEXT"}
     add = []
     for c, t in need.items():
         if c not in cols:

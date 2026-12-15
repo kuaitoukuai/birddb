@@ -4,37 +4,52 @@
 版本号规则见 CHANGELOG.md 第一节。
 """
 PROJECT = "鸟片库 · 拍鸟照片整理流水线"
-VERSION = "2.1.0"
-RELEASE_DATE = "2026-12-14"
+VERSION = "3.0.0"
+RELEASE_DATE = "2026-12-15"
 SCHEMA_VERSION = 9          # 见 CHANGELOG.md「数据库 schema 版本对照」
 STATUS = "stable"           # stable | rc | dev
 
 # 组件版本（各脚本独立演进时在这里登记）
 COMPONENTS = {
-    "birddb.py": "2.0.0",
-    "viewer.py": "2.5.0",
-    "release.py": "1.0.0",
-    "pipeline.py": "1.0.0",
+    # ---- 核心 ----
+    "birddb.py": "2.1.0",          # backup/restore/backups + 新列
+    "viewer.py": "3.0.0",          # 拆 static/ + meta 缓存 + 查表展示
+    "release.py": "1.1.0",         # 组件版本漂移检查
+    "pipeline.py": "1.1.0",        # 完成判据修正 + retry-failed + failures
+    # ---- AI 判断 ----
+    "ai_common.py": "1.0.0",       # 新增：重试/退避/解码缓存/失败记账
+    "ai_arbitrate.py": "2.0.0",    # B1 修复：ok 判定 + 截断识别
+    "ai_extra.py": "1.2.0",        # B2 修复 + 走公共模块
+    "ai_extra2.py": "1.2.0",       # 走公共模块
+    "ai_group.py": "1.0.0",        # 新增：合并三脚本 + 幂等缓存
+    "aesthetic_norm.py": "1.0.0",
+    "knowledge_build.py": "1.0.0",
+    "clear_labels.py": "1.0.0",
+    # ---- 物种识别 ----
     "species.py": "1.3.0",
     "species_bt.py": "1.1.0",
     "species_373.py": "1.0.0",
     "species_birder.py": "1.0.0",
-    "birdpose.py": "1.0.0",
+    "species_meta.py": "1.0.0",    # 新增：查表替代 AI 猜（B4/B7）
+    "birdbench.py": "1.0.0",       # 新增：真值基准（P2-1）
     "ensemble_species.py": "1.1.0",
-    "ai_arbitrate.py": "1.1.0",
-    "ai_extra.py": "1.1.0",
-    "ai_extra2.py": "1.1.0",
-    "aesthetic_norm.py": "1.0.0",
-    "knowledge_build.py": "1.0.0",
-    "clear_labels.py": "1.0.0",
+    "birdpose.py": "1.0.0",
+    # ---- 数据与导出 ----
+    "db_optimize.py": "1.0.0",     # 新增：索引/生成列/ANALYZE（P1-4）
+    "dedupe.py": "1.0.0",          # 新增：相似帧聚类（P4-3）
+    "export_best.py": "1.0.0",     # 新增：每组最佳帧导出（P4-1）
+    "make_guide.py": "1.0.0",      # 新增：物种图鉴（P4-2）
+    "protect_check.py": "1.0.0",   # 新增：保护物种预警（P4-4）
+    "timeline.py": "1.0.0",        # 新增：时间线分析（P4-5）
+    "make_xlsx.py": "1.2.0",
+    "make_tool_report.py": "1.0.0",
+    "species_exposure.py": "1.0.0",
+    "backup_by_date.py": "1.0.0",
+    # ---- 外部工具桥接 ----
     "tools_bridge.py": "1.1.0",
     "tool_firefly373.py": "1.0.0",
     "tool_synthet_eye.py": "1.0.0",
     "tool_gui_import.py": "1.0.0",
-    "make_xlsx.py": "1.2.0",
-    "make_tool_report.py": "1.0.0",
-    "species_exposure.py": "1.0.0",
-    "backfill_final.py": "1.0.0",
 }
 
 # schema 版本演进（与 PRAGMA user_version 对应）

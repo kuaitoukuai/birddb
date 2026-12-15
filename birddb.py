@@ -281,6 +281,11 @@ MIGRATE_COLS = {
     "ai_light": "TEXT",           # 光线：顺光|侧光|逆光|顶光|阴天|弱光
     "ai_plumage_cat": "TEXT",     # 羽色类别：白|黑|灰褐|棕褐|橄榄绿|黄|红|蓝|杂色
     "ai_extra2_at": "TEXT",
+    "ai_extra_ver": "TEXT",       # 七维判断用的提示词版本（B9）
+    "ai_extra2_ver": "TEXT",      # 生态美学用的提示词版本（B9）
+    "ai_protect_src": "TEXT",     # 保护级别数据来源（china_protection = 查表）
+    "ai_rarity_src": "TEXT",      # 少见度数据来源（gbif = 查表）
+    "ai_species_meta_at": "TEXT", # 查表回填时间
 }
 def connect(db):
     con = sqlite3.connect(db, timeout=60)
@@ -1250,6 +1255,104 @@ def cmd_sql(args):
     con.close()
 
 
+def cmd_backup(args):
+    """备份数据库，文件名带 schema 版本与时间戳
+
+    为什么必须做（P3-4）：
+        connect() 里的 MIGRATE_COLS 靠 ALTER TABLE ADD COLUMN 自动补列，
+        只能前进不能回退。一旦迁移出错，没有备份就没法恢复。
+    """
+    import shutil
+    from datetime import datetime as _dt
+    db = args.db
+    if not os.path.isfile(db):
+        print("数据库不存在：%s" % db)
+        return
+    uv = 0
+    try:
+        c = sqlite3.connect(db, timeout=30)
+        uv = c.execute("PRAGMA user_version").fetchone()[0]
+        # 迁移前先 checkpoint，保证 -wal 内容合并进主库
+        try:
+            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+        c.close()
+    except sqlite3.Error:
+        pass
+    stamp = _dt.now().strftime("%Y%m%d_%H%M%S")
+    out = args.out or ("%s.bak_v%d_%s" % (db, uv, stamp))
+    shutil.copy2(db, out)
+    size = os.path.getsize(out) / 1048576
+    print("已备份：%s" % out)
+    print("  schema v%d  %.1f MB" % (uv, size))
+
+    # 清理旧备份
+    d = os.path.dirname(db) or "."
+    base = os.path.basename(db)
+    baks = sorted([os.path.join(d, f) for f in os.listdir(d) if f.startswith(base + ".bak")])
+    if args.keep and len(baks) > args.keep:
+        for p in baks[:len(baks) - args.keep]:
+            try:
+                os.remove(p)
+                print("  清理旧备份：%s" % os.path.basename(p))
+            except OSError:
+                pass
+
+
+def cmd_restore(args):
+    """从备份恢复（会先把当前库备份一次，避免误操作）"""
+    import shutil
+    db = args.db
+    f = args.file
+    if not os.path.isfile(f):
+        print("备份文件不存在：%s" % f)
+        return
+    if not args.yes:
+        print("这会覆盖当前数据库：%s" % db)
+        print("确认请加 --yes")
+        return
+    if os.path.isfile(db):
+        stamp = __import__("datetime").datetime.now().strftime("%Y%m%d_%H%M%S")
+        safety = "%s.bak_before_restore_%s" % (db, stamp)
+        shutil.copy2(db, safety)
+        print("已先把当前库备份到：%s" % os.path.basename(safety))
+    for suf in ("-wal", "-shm"):
+        p = db + suf
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    shutil.copy2(f, db)
+    c = sqlite3.connect(db, timeout=30)
+    uv = c.execute("PRAGMA user_version").fetchone()[0]
+    n = c.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+    c.close()
+    print("已恢复：schema v%d，照片 %d 张" % (uv, n))
+
+
+def cmd_backups(args):
+    db = args.db
+    d = os.path.dirname(db) or "."
+    base = os.path.basename(db)
+    items = []
+    for f in os.listdir(d):
+        if f.startswith(base + ".bak"):
+            p = os.path.join(d, f)
+            st = os.stat(p)
+            items.append((st.st_mtime, f, st.st_size))
+    if not items:
+        print("没有备份")
+        return
+    items.sort(reverse=True)
+    print("=== 数据库备份（%d 个）===" % len(items))
+    from datetime import datetime as _dt
+    for mt, name, sz in items:
+        print("  %s  %8.1f MB  %s"
+              % (_dt.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M"), sz / 1048576, name))
+
+
 def cmd_label(args):
     """从 CSV 回写标注：列 file,species,verdict,reason,note"""
     import csv
@@ -1479,6 +1582,19 @@ def main():
     p.add_argument("query")
     p.add_argument("--limit", type=int, default=50)
     p.set_defaults(func=cmd_sql)
+
+    p = sub.add_parser("backup", help="备份数据库（带版本号，迁移前必做）")
+    p.add_argument("--out", default="", help="备份路径，默认 鸟片库.db.bak_<schema>_<时间>")
+    p.add_argument("--keep", type=int, default=10, help="最多保留几个备份")
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("restore", help="从备份恢复（会先备份当前库）")
+    p.add_argument("file")
+    p.add_argument("--yes", action="store_true", help="确认覆盖")
+    p.set_defaults(func=cmd_restore)
+
+    p = sub.add_parser("backups", help="列出所有备份")
+    p.set_defaults(func=cmd_backups)
 
     p = sub.add_parser("label", help="CSV 回写标注")
     p.add_argument("csv")

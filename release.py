@@ -68,6 +68,49 @@ def load_version():
     return out
 
 
+def check_component_drift(verbose=True):
+    """P3-5：检查「代码改了但组件版本没升」
+
+    做法：看 git 上一次提交之后，哪些登记的脚本被改过。
+    如果被改过但 _version.py 里的版本号没变，说明忘了升组件版本。
+    """
+    V = load_version()
+    comps = V.get("COMPONENTS") or {}
+    ok, _ = sh(["git", "rev-parse", "--is-inside-work-tree"])
+    if not ok:
+        return [], ["不是 git 仓库，跳过组件版本检查"]
+
+    # 工作区改动
+    ok2, dirty = sh(["git", "status", "--porcelain"])
+    changed = set()
+    if ok2:
+        for line in dirty.splitlines():
+            if not line.strip():
+                continue
+            path = line[3:].strip().strip('"')
+            if path in comps:
+                changed.add(path)
+
+    # 与上一个 tag 相比的改动
+    ok3, tag = sh(["git", "describe", "--tags", "--abbrev=0"])
+    if ok3 and tag.strip():
+        ok4, diff = sh(["git", "diff", "--name-only", tag.strip() + "..HEAD"])
+        if ok4:
+            for p in diff.splitlines():
+                p = p.strip()
+                if p in comps:
+                    changed.add(p)
+
+    warns = []
+    for f in sorted(changed):
+        warns.append("组件 %s 有改动，但版本仍是 %s（考虑升一下）" % (f, comps.get(f, "?")))
+    if verbose and warns:
+        print("[组件版本] %d 个组件有改动未升版" % len(warns))
+        for w in warns[:8]:
+            print("  ! " + w)
+    return [], warns
+
+
 def check_all(verbose=True):
     """返回 (errors, warnings)"""
     V = load_version()
@@ -138,6 +181,10 @@ def check_all(verbose=True):
         if ok3 and not out3.strip():
             warns.append("当前版本还没打 tag（跑 release.py tag）")
 
+    # 8) 组件版本漂移（P3-5）
+    _c_err, c_warns = check_component_drift(verbose=False)
+    warns.extend(c_warns)
+
     if verbose:
         print("版本 %s  (%s, %s)" % (ver, V.get("RELEASE_DATE"), V.get("STATUS")))
         print("schema v%s" % V.get("SCHEMA_VERSION"))
@@ -147,8 +194,10 @@ def check_all(verbose=True):
                 print("  ✗ " + e)
         if warns:
             print("\n[提醒] %d 项" % len(warns))
-            for w in warns:
+            for w in warns[:12]:
                 print("  ! " + w)
+            if len(warns) > 12:
+                print("  ...（共 %d 项）" % len(warns))
         if not errs and not warns:
             print("\n✓ 全部检查通过")
     return errs, warns

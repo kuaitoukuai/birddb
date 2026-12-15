@@ -86,68 +86,40 @@ def load_model_cfg(prefer="deepseek-flash"):
 # ============================== 图像 ==============================
 
 def crop_b64(row, size=IMG_SIZE, pad=IMG_PAD):
-    """鸟框外扩成正方形 + 真实背景填满 → JPEG base64"""
-    import cv2
-    import birddb
-    img = birddb.load_preview(row["path"], row["ext"] or "")
-    if img is None:
-        return None
-    h, w = img.shape[:2]
-    try:
-        x1, y1, x2, y2 = [float(v) for v in json.loads(row["box"])]
-    except Exception:
-        return None
-    sx, sy = w / float(row["W"] or w), h / float(row["H"] or h)
-    x1, y1, x2, y2 = x1 * sx, y1 * sy, x2 * sx, y2 * sy
-    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-    side = max(int(max(x2 - x1, y2 - y1) * (1 + 2 * pad)), 64)
-    X1 = max(0, min(int(cx - side / 2), w - side)) if w > side else 0
-    Y1 = max(0, min(int(cy - side / 2), h - side)) if h > side else 0
-    sub = img[Y1:min(h, Y1 + side), X1:min(w, X1 + side)]
-    if sub.size == 0:
-        return None
-    sub = cv2.resize(sub, (size, size), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", sub, [cv2.IMWRITE_JPEG_QUALITY, 88])
-    return base64.b64encode(buf.tobytes()).decode() if ok else None
+    """鸟框外扩成正方形 + 真实背景填满 → JPEG base64
+
+    v2.2.0：走 ai_common.bbox_jpeg_b64，带磁盘解码缓存（P1-1）。
+    返回值保持兼容（只返回 b64），失败时返回 None；详细原因通过 crop_b64_err 取。
+    """
+    import ai_common as AC
+    b64, _err = AC.bbox_jpeg_b64(row, size=size, pad=pad)
+    return b64
+
+
+def crop_b64_ex(row, size=IMG_SIZE, pad=IMG_PAD):
+    """返回 (b64, err)，err 用于把「文件读不了」和「裁剪失败」区分开"""
+    import ai_common as AC
+    return AC.bbox_jpeg_b64(row, size=size, pad=pad)
 
 
 # ============================== 调用 ==============================
 
 def call_vision(cfg, images_b64, hint=""):
-    """把多张图 + 系统提示发给视觉模型，返回 (parsed_dict, meta)"""
-    content = [{
-        "type": "text",
-        "text": "这是同一段连拍，共 %d 张，拍的是同一只鸟的不同姿态。请判断鸟种。%s"
-                % (len(images_b64), ("\n" + hint) if hint else ""),
-    }]
-    for b in images_b64:
-        content.append({"type": "image_url",
-                        "image_url": {"url": "data:image/jpeg;base64," + b}})
-    body = {
-        "model": cfg.get("id") or "deepseek-flash",
-        "messages": [{"role": "system", "content": SYS_PROMPT},
-                     {"role": "user", "content": content}],
-        "max_tokens": MAX_TOKENS,
-        "temperature": 0.1,
-    }
-    t0 = time.time()
-    req = urllib.request.Request(
-        cfg["url"], data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json",
-                 "Authorization": "Bearer " + cfg["apiKey"]})
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        out = json.loads(resp.read().decode())
-    el = int((time.time() - t0) * 1000)
-    u = out.get("usage") or {}
-    txt = (out["choices"][0]["message"].get("content") or "").strip()
-    meta = {
-        "latency_ms": el,
-        "tokens_in": u.get("prompt_tokens"),
-        "tokens_out": u.get("completion_tokens"),
-        "reasoning_tokens": (u.get("completion_tokens_details") or {}).get("reasoning_tokens"),
-        "raw": txt,
-    }
-    return parse_json(txt), meta
+    """把多张图 + 系统提示发给视觉模型，返回 (parsed_dict, meta)
+
+    v2.2.0：改走 ai_common.call_vision，获得：
+      · 指数退避重试（429/5xx/连接重置不再整组丢弃）
+      · 截断识别（reasoning 吃光 max_tokens 时自动提到 16000 重试）
+      · meta 里带 attempts / truncated，便于诊断
+    """
+    import ai_common as AC
+    user_text = ("这是同一段连拍，共 %d 张，拍的是同一只鸟的不同姿态。请判断鸟种。%s"
+                 % (len(images_b64), ("\n" + hint) if hint else ""))
+    r = AC.call_vision(cfg, SYS_PROMPT, images_b64, user_text,
+                       max_tokens=MAX_TOKENS, timeout=300, tag="arb")
+    meta = r["meta"]
+    meta["no_content"] = not (r["content"] or "").strip()
+    return r["data"], meta
 
 
 def parse_json(txt):
@@ -237,13 +209,20 @@ def judge_verdict(ai_zh, ai_sci, prev):
 # ============================== 主流程 ==============================
 
 def pick_groups(con, args):
-    """挑出要裁决的组"""
+    """挑出要裁决的组
+
+    v2.2.0 修复 B1 的「永不收敛」：原逻辑只看 photos.species_ai2 是否为空，
+    但 G5 那种「仲裁记录 ok=1 却 species_zh=NULL」的组会永远算作未完成。
+    现在改为：以 bird_arbitration 里最近一次 ok=1 且 species_zh 非空为「已完成」。
+    """
     where = ["p.status='bird'", "p.group_id IS NOT NULL"]
     if args.scope == "disagree":
         where.append("p.species_ens_agree = 0")
     if args.group:
         where.append("p.group_id = %d" % int(args.group))
     w = " AND ".join(where)
+
+    # 「完成」= 该组存在一条成功的仲裁记录（ok=1 且 species_zh 非空）
     sql = """
       SELECT p.group_id gid, COUNT(*) n,
              SUM(CASE WHEN IFNULL(p.species_ai2,'')='' THEN 1 ELSE 0 END) todo
@@ -252,11 +231,34 @@ def pick_groups(con, args):
       ORDER BY n DESC
     """ % w
     rows = [dict(r) for r in con.execute(sql)]
-    if not args.redo:
-        rows = [r for r in rows if r["todo"] > 0]
+
+    done = done_groups(con)
+    rows = [r for r in rows if r["gid"] not in done]
+
+    if args.retry_failed:
+        try:
+            import ai_common as AC
+            bad = {r[0] for r in con.execute(
+                "SELECT DISTINCT group_id FROM ai_failures "
+                "WHERE step IN ('ai_arbitrate','ai_arbitrate_crop') AND group_id IS NOT NULL")}
+        except sqlite3.Error:
+            bad = set()
+        rows = [r for r in rows if r["gid"] in bad]
+        print("  [retry-failed] 历史失败组 %d 个" % len(bad))
+
     if args.max_groups:
         rows = rows[:args.max_groups]
     return rows
+
+
+def done_groups(con):
+    """已成功裁决的组（ok=1 且 species_zh 非空）"""
+    try:
+        return {r[0] for r in con.execute(
+            """SELECT DISTINCT group_id FROM bird_arbitration
+               WHERE ok=1 AND IFNULL(species_zh,'')<>''""")}
+    except sqlite3.Error:
+        return set()
 
 
 def load_group_photos(con, gid, max_images, min_score):
@@ -302,13 +304,21 @@ def process_group(con, cfg, gid, args, stat):
     imgs = []
     used = []
     for r in rows:
-        try:
-            b = crop_b64(r)
-        except Exception:
-            b = None
+        b, cerr = crop_b64_ex(r)
         if b:
             imgs.append(b)
             used.append(r)
+        elif cerr:
+            # 不静默丢弃：把「读不到图」记入失败表，便于之后排查与重试
+            stat.setdefault("img_err", {})
+            stat["img_err"][cerr.split(":")[0]] = stat["img_err"].get(cerr.split(":")[0], 0) + 1
+            if not args.dry_run:
+                try:
+                    import ai_common as AC
+                    AC.note_failure(args.db, r["id"], "ai_arbitrate_crop", cerr,
+                                    PROMPT_VER, cfg.get("id"), 0, gid)
+                except Exception:
+                    pass
     if not imgs:
         stat["no_img"] += 1
         print("  G%-4d 无可用图像，跳过" % gid)
@@ -337,11 +347,30 @@ def process_group(con, cfg, gid, args, stat):
 
     if all(s["data"] is None for s in samples):
         stat["fail"] += 1
+        # 关键修复（B1）：last_err 可能为 None（解析失败不抛异常），
+        # 绝不能让它落到 _write_run 里被 "ok = 0 if err else 1" 判成成功。
+        if not last_err:
+            metas = [s.get("meta") or {} for s in samples]
+            if any(m.get("truncated") for m in metas):
+                last_err = "truncated_reasoning"
+            elif any(m.get("no_content") for m in metas):
+                last_err = "empty_content"
+            elif any((m.get("tokens_out") or 0) > 0 for m in metas):
+                last_err = "no_valid_json"
+            else:
+                last_err = "no_response"
         print("  G%-4d 全部采样失败 %s" % (gid, (last_err or "")[:100]))
         if not args.dry_run:
             _write_run(con, gid, used, cfg, None,
                        samples[-1]["meta"] if samples else meta_empty(),
                        prev, "error", last_err, None, 0.0, samples)
+            try:
+                import ai_common as AC
+                for r in used:
+                    AC.note_failure(args.db, r["id"], "ai_arbitrate", last_err,
+                                    PROMPT_VER, cfg.get("id"), len(samples), gid)
+            except Exception:
+                pass
         return
 
     data, stab, note = vote_samples(samples)
@@ -438,6 +467,8 @@ def main():
     ap.add_argument("--min-stab", type=float, default=0.0,
                     help="自洽率低于此值标为 unsure（建议 0.67）")
     ap.add_argument("--jobs", type=int, default=6, help="并发组数（默认 6）")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="只重试历史上失败的组（读 ai_failures 表）")
     args = ap.parse_args()
 
     import birddb
@@ -509,6 +540,18 @@ def meta_empty():
 def _write_run(con, gid, used, cfg, data, meta, prev, verdict, err,
                consensus=None, stab=None, samples=None):
     d = data or {}
+    # 关键修复（B1）：成功必须有实际的物种结论。
+    # 原来只判 err，导致「ok=1 但 species_zh=NULL」这种脏数据（G5 就是这样）。
+    species_zh = (d.get("species_zh") or "").strip()
+    if err:
+        ok = 0
+        err = err[:300]
+    elif not species_zh:
+        ok = 0
+        err = "empty_species"
+    else:
+        ok = 1
+        err = None
     cur = con.execute("""INSERT INTO bird_arbitration
         (group_id,n_photos,photo_ids,model,prompt_ver,
          species_zh,species_en,scientific,confidence,reason,features,alternatives,raw_json,
@@ -533,7 +576,7 @@ def _write_run(con, gid, used, cfg, data, meta, prev, verdict, err,
              ensure_ascii=False),
          meta.get("latency_ms"), meta.get("tokens_in"), meta.get("tokens_out"),
          meta.get("reasoning_tokens"),
-         0 if err else 1, err, datetime.now().isoformat(timespec="seconds")))
+         ok, err, datetime.now().isoformat(timespec="seconds")))
     con.commit()
     return cur.lastrowid
 

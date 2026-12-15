@@ -2,13 +2,79 @@
 
 > **🗂 接手 AI 请先看 [`归档交接_20261211.md`](归档交接_20261211.md)（v1.5.1 归档，含完整上下文与启动包）**
 > 版本历史见 [`CHANGELOG.md`](CHANGELOG.md)；文件校验见 `_archive_manifest.json`
-> **📋 下一步怎么改：见 [`优化升级方案_20261215.md`](优化升级方案_20261215.md)（P0 修 bug → P1 省成本 → P2 提质量 → P3 拆架构 → P4 加功能）**
+> **📋 优化方案：[`优化升级方案_20261215.md`](优化升级方案_20261215.md)**（v3.0.0 已实现 P0→P4 全部条目）
 
 把「选鸟片」从一次性脚本变成**可累积的资产**：每张照片只分析一次，之后所有筛选、导出、统计都走数据库。
 
-- 单文件 SQLite：`鸟片库.db`（当前 **6913 条记录 / 在线 6207 / 有鸟 3264 / 22 MB**，不含图）
+- 单文件 SQLite：`鸟片库.db`（当前 **6913 条记录 / 在线 6207 / 有鸟 3264 / 29 MB**，不含图）
 - 一条命令导入一整张卡，**已处理过的自动跳过**（3143 张重扫 2.5 秒）
 - 人工决策（入选/剔除/物种）写进库，导出可 1:1 还原
+
+---
+
+## 常用命令速查（v3.0.0）
+
+```bash
+PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
+cd "C:/Users/admin/Desktop/望远镜2026.10.10/鸟片库"
+
+# —— 日常 ——
+PYTHONIOENCODING=utf-8 "$PY" pipeline.py status      # 流水线断在哪
+PYTHONIOENCODING=utf-8 "$PY" pipeline.py run         # 跑（自动跳过已完成）
+PYTHONIOENCODING=utf-8 "$PY" viewer.py --port 8765   # 打开查看器
+
+# —— 导出与报告 ——
+PYTHONIOENCODING=utf-8 "$PY" export_best.py          # 每组最佳帧（282 张）
+PYTHONIOENCODING=utf-8 "$PY" make_guide.py           # 物种图鉴 HTML
+PYTHONIOENCODING=utf-8 "$PY" timeline.py --html      # 时间线图表
+PYTHONIOENCODING=utf-8 "$PY" protect_check.py --csv  # 保护物种清单
+
+# —— 数据维护 ——
+PYTHONIOENCODING=utf-8 "$PY" birddb.py backup        # 备份（带 schema 版本）
+PYTHONIOENCODING=utf-8 "$PY" db_optimize.py          # 索引优化 + 查询报告
+PYTHONIOENCODING=utf-8 "$PY" dedupe.py               # 相似帧去重
+PYTHONIOENCODING=utf-8 "$PY" species_meta.py report  # 物种属性查表覆盖
+
+# —— 质量与验收 ——
+PYTHONIOENCODING=utf-8 "$PY" release.py check        # 8 项一致性校验
+PYTHONIOENCODING=utf-8 "$PY" -m pytest tests/ -q     # 20 项冒烟测试
+PYTHONIOENCODING=utf-8 "$PY" birdbench.py status     # 真值基准进度
+```
+
+---
+
+## 架构（v3.0.0 拆分后）
+
+```
+viewer.py            962 行  Flask 路由
+static/index.html          HTML 骨架
+static/app.css            样式（3 套主题）
+static/app.js             前端逻辑
+
+ai_common.py         AI 调用公共层：重试/退避/解码缓存/失败记账
+ai_arbitrate.py      物种裁决（组级多图 + 多次采样投票）
+ai_extra.py          七维判断（年龄/性别/姿态/生境/羽色/行为/可辨识度）
+ai_extra2.py         生态美学（居留型/保护级别/美学/光线/构图）
+ai_group.py          合并版：一次调用拿全部（省 76% 送图）
+
+species_meta.py      物种属性查表（替代 AI 猜测）
+species_bt.py        BirdTrace 10480 类
+species_373.py       firefly373 373 类
+ensemble_species.py  多模型融合（按学名）
+birdpose.py          鸟眼关键点 + 头部锐度 + 飞版
+
+birddb.py            数据库 schema/迁移/备份
+db_optimize.py       索引与生成列
+dedupe.py            相似帧聚类
+birdbench.py         真值基准
+
+pipeline.py          一键流水线（12 步）
+release.py           版本管理（8 项校验）
+```
+
+---
+
+## 物种识别与质量分析（v3.0.0）
 
 ---
 
