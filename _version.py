@@ -4,7 +4,7 @@
 版本号规则见 CHANGELOG.md 第一节。
 """
 PROJECT = "鸟片库 · 拍鸟照片整理流水线"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 RELEASE_DATE = "2026-12-15"
 SCHEMA_VERSION = 9          # 见 CHANGELOG.md「数据库 schema 版本对照」
 STATUS = "stable"           # stable | rc | dev
@@ -32,6 +32,8 @@ COMPONENTS = {
     "species_birder.py": "1.0.0",
     "species_meta.py": "1.0.0",    # 新增：查表替代 AI 猜（B4/B7）
     "birdbench.py": "1.0.0",       # 新增：真值基准（P2-1）
+    "group_audit.py": "1.0.0",     # 新增：连拍分组质量审计与拆分
+    "ai_agent_bridge.py": "1.0.0", # 新增：Agent 视觉判断桥接（API key 失效时的替代）
     "ensemble_species.py": "1.1.0",
     "birdpose.py": "1.0.0",
     # ---- 数据与导出 ----

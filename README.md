@@ -2,7 +2,7 @@
 
 > **🗂 接手 AI 请先看 [`归档交接_20261211.md`](归档交接_20261211.md)（v1.5.1 归档，含完整上下文与启动包）**
 > 版本历史见 [`CHANGELOG.md`](CHANGELOG.md)；文件校验见 `_archive_manifest.json`
-> **📋 优化方案：[`优化升级方案_20261215.md`](优化升级方案_20261215.md)**（v3.0.0 已实现 P0→P4 全部条目）
+> **📋 优化方案：[`优化升级方案_20261215.md`](优化升级方案_20261215.md)**（v3.0.0 实现 P0→P4；v3.1.0 修复连拍分组缺陷）
 
 把「选鸟片」从一次性脚本变成**可累积的资产**：每张照片只分析一次，之后所有筛选、导出、统计都走数据库。
 
@@ -12,7 +12,7 @@
 
 ---
 
-## 常用命令速查（v3.0.0）
+## 常用命令速查（v3.1.0）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -34,6 +34,7 @@ PYTHONIOENCODING=utf-8 "$PY" birddb.py backup        # 备份（带 schema 版�
 PYTHONIOENCODING=utf-8 "$PY" db_optimize.py          # 索引优化 + 查询报告
 PYTHONIOENCODING=utf-8 "$PY" dedupe.py               # 相似帧去重
 PYTHONIOENCODING=utf-8 "$PY" species_meta.py report  # 物种属性查表覆盖
+PYTHONIOENCODING=utf-8 "$PY" group_audit.py --report # 分组质量审计
 
 # —— 质量与验收 ——
 PYTHONIOENCODING=utf-8 "$PY" release.py check        # 8 项一致性校验
@@ -74,7 +75,7 @@ release.py           版本管理（8 项校验）
 
 ---
 
-## 物种识别与质量分析（v3.0.0）
+## 物种识别与质量分析（v3.1.0）
 
 ---
 
