@@ -286,6 +286,14 @@ MIGRATE_COLS = {
     "ai_protect_src": "TEXT",     # 保护级别数据来源（china_protection = 查表）
     "ai_rarity_src": "TEXT",      # 少见度数据来源（gbif = 查表）
     "ai_species_meta_at": "TEXT", # 查表回填时间
+    # v10 · 内容哈希 + 感知哈希 + 缺失 EXIF（v3.4.0）
+    "sha256": "TEXT",            # 文件内容 SHA-256（64 hex）
+    "md5": "TEXT",               # 文件内容 MD5（32 hex）
+    "phash": "TEXT",             # 感知哈希 64 bit（十六进制）
+    "aperture": "REAL",          # 光圈 f 值（原 EXIF 缺）
+    "file_type": "TEXT",         # 文件类型：raw/jpg/video/sidecar/other
+    "hash_at": "TEXT",           # 哈希计算时间
+    "exif_fixed_at": "TEXT",     # 补 EXIF 时间
 }
 def connect(db):
     con = sqlite3.connect(db, timeout=60)
@@ -409,10 +417,15 @@ def _worker_init(cfg):
 
 
 def load_preview(path, ext):
-    """抽可检测的预览图：RAW 取内嵌 JPEG（快 7 倍），位图直接读"""
+    """抽可检测的预览图：RAW 取内嵌 JPEG（快 7 倍），位图直接读
+
+    注意：ext 统一转小写比较。
+    曾经踩过坑：调用方传 '.CR2'（大写）时 `ext in RAW_EXT` 为 False，
+    会落到 np.fromfile 分支把 RAW 当普通图片解 → 返回 None → 照片被误判「无鸟」。
+    """
     import numpy as np
     import cv2
-    if ext in RAW_EXT:
+    if (ext or "").lower() in RAW_EXT:
         import rawpy
         try:
             with rawpy.imread(path) as r:

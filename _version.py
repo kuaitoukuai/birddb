@@ -4,7 +4,7 @@
 版本号规则见 CHANGELOG.md 第一节。
 """
 PROJECT = "鸟片库 · 拍鸟照片整理流水线"
-VERSION = "3.3.0"
+VERSION = "3.5.0"
 RELEASE_DATE = "2026-12-15"
 SCHEMA_VERSION = 9          # 见 CHANGELOG.md「数据库 schema 版本对照」
 STATUS = "stable"           # stable | rc | dev
@@ -12,7 +12,7 @@ STATUS = "stable"           # stable | rc | dev
 # 组件版本（各脚本独立演进时在这里登记）
 COMPONENTS = {
     # ---- 核心 ----
-    "birddb.py": "2.2.0",          # 分组加同天+最大跨度约束（v3.3.0）
+    "birddb.py": "2.3.0",          # schema v10：sha256/md5/phash/aperture（v3.4.0）
     "viewer.py": "3.0.0",          # 拆 static/ + meta 缓存 + 查表展示
     "release.py": "1.1.0",         # 组件版本漂移检查
     "pipeline.py": "1.2.0",        # 完成判据修正 + retry-failed + failures
@@ -34,6 +34,14 @@ COMPONENTS = {
     "birdbench.py": "1.0.0",       # 新增：真值基准（P2-1）
     "group_audit.py": "1.0.0",     # 新增：连拍分组质量审计与拆分
     "ai_agent_bridge.py": "1.2.0", # Agent 视觉判断桥接（已判完 1174 张）
+    "hash_fill.py": "1.1.0",       # 新增：SHA256/MD5 内容哈希
+    "exif_fill.py": "1.1.0",       # 新增：补 focal/aperture/lens/W/H
+    "topiq_score.py": "1.1.0",     # 新增：TOPIQ 客观画质评分
+    "quality_scan.py": "1.1.0",    # 新增：曝光/噪点/对比度体检
+    "register_all.py": "1.1.0",    # 新增：非照片文件登记
+    "intake.py": "1.1.0",          # 新增：新批次入库（I盘优先，掉盘切Z盘）
+    "dup_analyze.py": "1.0.0",      # 新增：重复照片分析（字节级/同名同大）
+    "reorganize.py": "1.0.0",       # 新增：按拍摄日期整理 + 清理重复
     "ensemble_species.py": "1.1.0",
     "birdpose.py": "1.0.0",
     # ---- 数据与导出 ----
