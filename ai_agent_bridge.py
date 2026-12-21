@@ -315,13 +315,8 @@ def cmd_import(a):
     }
 
     def pick(v, key, default="不确定"):
-        if not v:
-            return default
-        s = str(v).strip()
-        for x in ENUMS[key]:
-            if x in s:
-                return x
-        return default
+        from enum_norm import norm_enum
+        return norm_enum(v, ENUMS[key], default)
 
     def num(v, lo, hi):
         try:
@@ -396,25 +391,67 @@ def cmd_import(a):
             bgc=num(item.get("bg_clean"), 0, 1),
         )
         for pid in pids:
-            con.execute("""UPDATE photos SET
-                species_ai2=?, species_ai2_p=?, species_ai2_sci=?,
-                species_ai2_reason=?, species_ai2_feat=?, species_ai2_alt=?,
-                species_ai2_stab=1.0, species_ai2_at=?, species_ai2_vote='agent',
-                ai_age=?, ai_age_conf=?, ai_sex=?, ai_sex_conf=?,
-                ai_pose=?, ai_habitat=?, ai_behavior=?, ai_plumage=?, ai_plumage_cat=?,
-                ai_quality=?, ai_quality_reason=?,
-                ai_aesthetic=?, ai_comp=?, ai_light=?, ai_eye_contact=?,
-                ai_env=?, ai_bg_clean=?,
-                ai_extra_at=?, ai_extra_ver=?, ai_extra2_at=?, ai_extra2_ver=?
-              WHERE id=?""",
-                       (vals["sp"], vals["conf"], vals["sci"],
-                        vals["reason"], vals["feats"], vals["alts"], now,
-                        vals["age"], vals["agec"], vals["sex"], vals["sexc"],
-                        vals["pose"], vals["hab"], vals["beh"], vals["plum"], vals["plumcat"],
-                        vals["qual"], vals["qualr"],
-                        vals["aes"], vals["comp"], vals["light"], vals["eye"],
-                        vals["env"], vals["bgc"],
-                        now, PROMPT_VER, now, PROMPT_VER, pid))
+            if getattr(a, "force", False):
+                con.execute("""UPDATE photos SET
+                    species_ai2=?, species_ai2_p=?, species_ai2_sci=?,
+                    species_ai2_reason=?, species_ai2_feat=?, species_ai2_alt=?,
+                    species_ai2_stab=1.0, species_ai2_at=?, species_ai2_vote='agent',
+                    ai_age=?, ai_age_conf=?, ai_sex=?, ai_sex_conf=?,
+                    ai_pose=?, ai_habitat=?, ai_behavior=?, ai_plumage=?, ai_plumage_cat=?,
+                    ai_quality=?, ai_quality_reason=?,
+                    ai_aesthetic=?, ai_comp=?, ai_light=?, ai_eye_contact=?,
+                    ai_env=?, ai_bg_clean=?,
+                    ai_extra_at=?, ai_extra_ver=?, ai_extra2_at=?, ai_extra2_ver=?
+                  WHERE id=?""",
+                           (vals["sp"], vals["conf"], vals["sci"],
+                            vals["reason"], vals["feats"], vals["alts"], now,
+                            vals["age"], vals["agec"], vals["sex"], vals["sexc"],
+                            vals["pose"], vals["hab"], vals["beh"], vals["plum"], vals["plumcat"],
+                            vals["qual"], vals["qualr"],
+                            vals["aes"], vals["comp"], vals["light"], vals["eye"],
+                            vals["env"], vals["bgc"],
+                            now, PROMPT_VER, now, PROMPT_VER, pid))
+            else:
+                # 默认只补空：绝不覆盖已有的可靠裁决/AI 字段。
+                con.execute("""UPDATE photos SET
+                    species_ai2=COALESCE(NULLIF(species_ai2,''), ?),
+                    species_ai2_p=COALESCE(species_ai2_p, ?),
+                    species_ai2_sci=COALESCE(NULLIF(species_ai2_sci,''), ?),
+                    species_ai2_reason=COALESCE(NULLIF(species_ai2_reason,''), ?),
+                    species_ai2_feat=COALESCE(NULLIF(species_ai2_feat,''), ?),
+                    species_ai2_alt=COALESCE(NULLIF(species_ai2_alt,''), ?),
+                    species_ai2_at=CASE WHEN IFNULL(species_ai2,'')='' THEN ? ELSE species_ai2_at END,
+                    species_ai2_vote=CASE WHEN IFNULL(species_ai2,'')='' THEN 'agent' ELSE species_ai2_vote END,
+                    ai_age=COALESCE(NULLIF(ai_age,''), ?),
+                    ai_age_conf=COALESCE(ai_age_conf, ?),
+                    ai_sex=COALESCE(NULLIF(ai_sex,''), ?),
+                    ai_sex_conf=COALESCE(ai_sex_conf, ?),
+                    ai_pose=COALESCE(NULLIF(ai_pose,''), ?),
+                    ai_habitat=COALESCE(NULLIF(ai_habitat,''), ?),
+                    ai_behavior=COALESCE(NULLIF(ai_behavior,''), ?),
+                    ai_plumage=COALESCE(NULLIF(ai_plumage,''), ?),
+                    ai_plumage_cat=COALESCE(NULLIF(ai_plumage_cat,''), ?),
+                    ai_quality=COALESCE(NULLIF(ai_quality,''), ?),
+                    ai_quality_reason=COALESCE(NULLIF(ai_quality_reason,''), ?),
+                    ai_aesthetic=COALESCE(ai_aesthetic, ?),
+                    ai_comp=COALESCE(NULLIF(ai_comp,''), ?),
+                    ai_light=COALESCE(NULLIF(ai_light,''), ?),
+                    ai_eye_contact=COALESCE(NULLIF(ai_eye_contact,''), ?),
+                    ai_env=COALESCE(NULLIF(ai_env,''), ?),
+                    ai_bg_clean=COALESCE(ai_bg_clean, ?),
+                    ai_extra_at=CASE WHEN ai_extra_at IS NULL THEN ? ELSE ai_extra_at END,
+                    ai_extra_ver=CASE WHEN ai_extra_ver IS NULL THEN ? ELSE ai_extra_ver END,
+                    ai_extra2_at=CASE WHEN ai_extra2_at IS NULL THEN ? ELSE ai_extra2_at END,
+                    ai_extra2_ver=CASE WHEN ai_extra2_ver IS NULL THEN ? ELSE ai_extra2_ver END
+                  WHERE id=?""",
+                           (vals["sp"], vals["conf"], vals["sci"],
+                            vals["reason"], vals["feats"], vals["alts"], now,
+                            vals["age"], vals["agec"], vals["sex"], vals["sexc"],
+                            vals["pose"], vals["hab"], vals["beh"], vals["plum"], vals["plumcat"],
+                            vals["qual"], vals["qualr"],
+                            vals["aes"], vals["comp"], vals["light"], vals["eye"],
+                            vals["env"], vals["bgc"],
+                            now, PROMPT_VER, now, PROMPT_VER, pid))
             n_photos += 1
         # 仲裁记录
         try:
@@ -457,6 +494,8 @@ def main():
 
     p = sub.add_parser("import", help="导入判断结果")
     p.add_argument("file")
+    p.add_argument("--force", action="store_true",
+                   help="显式允许覆盖整组已有 AI 结论；默认只补空")
     p.set_defaults(func=cmd_import)
 
     p = sub.add_parser("status", help="看进度")

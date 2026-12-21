@@ -46,8 +46,9 @@ def pct_rank(vals):
         j = i
         while j + 1 < n and vals[order[j + 1]][1] == vals[order[i]][1]:
             j += 1
-        avg = (i + j) / 2.0
-        p = avg / (n - 1) * 100.0
+        # 同值组按该组最高名次计分：并列最高=100，符合“挑封面/最高分”语义；
+        # 原平均名次会让同组全同分只得 50，破坏 Top5% 选取。
+        p = j / (n - 1) * 100.0
         for k in range(i, j + 1):
             out[vals[order[k]][0]] = round(p, 1)
         i = j + 1

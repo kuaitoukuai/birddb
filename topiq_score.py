@@ -71,16 +71,12 @@ def load_model():
 
 
 def _viewer_thumb(row):
-    """viewer 的 480px 缩略图缓存（_thumbs/<key>.jpg，已按鸟框裁切）
-
-    key 与 viewer.thumb_of 完全一致：md5(path|mtime|box|THUMB_W)[:16]
-    """
-    import hashlib
-    W = 480
-    key = hashlib.md5(("%s|%s|%s|%s" % (row["path"], row["mtime"],
-                                        row["box"], W)).encode()).hexdigest()[:16]
-    p = os.path.join(HERE, "_thumbs", key + ".jpg")
-    return p if os.path.isfile(p) else None
+    """viewer 的缩略图缓存：直接复用 viewer.thumb_of 的 key 逻辑。"""
+    try:
+        import viewer
+        return viewer.thumb_of(row)
+    except Exception:
+        return None
 
 
 def crop_for_topiq(row, pad=0.3):

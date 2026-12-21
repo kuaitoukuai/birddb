@@ -233,7 +233,10 @@ def pick_groups(con, args):
     rows = [dict(r) for r in con.execute(sql)]
 
     done = done_groups(con)
-    rows = [r for r in rows if r["gid"] not in done]
+    if getattr(args, "redo", False):
+        print("  [redo] 忽略已裁决组过滤，允许重跑")
+    else:
+        rows = [r for r in rows if r["gid"] not in done]
 
     if args.retry_failed:
         try:
@@ -246,6 +249,8 @@ def pick_groups(con, args):
         rows = [r for r in rows if r["gid"] in bad]
         print("  [retry-failed] 历史失败组 %d 个" % len(bad))
 
+    if getattr(args, "limit", 0):
+        rows = rows[:args.limit]
     if args.max_groups:
         rows = rows[:args.max_groups]
     return rows
@@ -264,7 +269,7 @@ def done_groups(con):
 def load_group_photos(con, gid, max_images, min_score):
     sql = """SELECT id,name,path,ext,box,W,H,score,species_ens,species_bt,species_bt_top3,
                     species_alt,species_alt_top3,species_ens_agree
-             FROM photos WHERE group_id=? AND status='bird' AND box IS NOT NULL"""
+             FROM photos WHERE group_id=? AND status='bird' AND online=1 AND box IS NOT NULL"""
     p = [gid]
     if min_score is not None:
         sql += " AND score >= ?"
@@ -469,6 +474,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=6, help="并发组数（默认 6）")
     ap.add_argument("--retry-failed", action="store_true",
                     help="只重试历史上失败的组（读 ai_failures 表）")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="只处理前 N 组（pipeline --limit 透传；等价于 --max-groups N）")
     args = ap.parse_args()
 
     import birddb

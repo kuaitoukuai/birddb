@@ -130,7 +130,7 @@ def build_cmd(step, a):
     src = a.scan or "I:/DCIM"
     cmd = [PY] + [t.format(src=src, jobs=a.jobs, ai_jobs=a.ai_jobs, samples=a.samples)
                   for t in tmpl]
-    if a.limit and key not in ("scan", "group", "score", "ensemble", "knowledge"):
+    if a.limit and key not in ("scan", "group", "score", "ensemble", "knowledge", "ai_arbitrate"):
         # 这些脚本支持 --limit
         cmd += ["--limit", str(a.limit)]
     # 只重试失败项：把开关透传给支持它的 AI 脚本

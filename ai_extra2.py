@@ -173,13 +173,8 @@ def parse_json(txt):
 
 
 def pick(v, allowed, default="不确定"):
-    if not v:
-        return default
-    v = str(v).strip()
-    for a in allowed:
-        if a in v:
-            return a
-    return default
+    from enum_norm import norm_enum
+    return norm_enum(v, allowed, default)
 
 
 RESIDENTS = ["留鸟", "夏候鸟", "冬候鸟", "旅鸟", "迷鸟", "不确定"]

@@ -142,13 +142,8 @@ def parse_json(txt):
 
 
 def norm(v, allowed, default="不确定"):
-    if not v:
-        return default
-    v = str(v).strip()
-    for a in allowed:
-        if a in v:
-            return a
-    return default
+    from enum_norm import norm_enum
+    return norm_enum(v, allowed, default)
 
 
 AGES = ["成鸟", "亚成鸟", "幼鸟", "雏鸟", "不确定"]
