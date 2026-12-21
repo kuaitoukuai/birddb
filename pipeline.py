@@ -80,7 +80,7 @@ STEPS = [
      # 原因：Agent 桥接（ai_agent_bridge）写回时只更新 photos，不一定插仲裁记录，
      # 原来只看 bird_arbitration 会把已判完的组反复算作未完成。
      """SELECT COUNT(DISTINCT p.group_id) FROM photos p
-        WHERE p.status='bird' AND p.group_id IS NOT NULL
+        WHERE p.status='bird' AND p.online=1 AND p.group_id IS NOT NULL
           AND IFNULL(p.species_ai2,'')=''
           AND NOT EXISTS (
             SELECT 1 FROM bird_arbitration b

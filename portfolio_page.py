@@ -56,12 +56,12 @@ a{color:var(--accent)}
 .cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .cover .shade{position:absolute;inset:0;background:linear-gradient(180deg,
      rgba(0,0,0,.42) 0%,rgba(0,0,0,0) 26%,rgba(0,0,0,0) 50%,rgba(0,0,0,.78) 100%)}
-.cover .kick{position:absolute;left:16mm;top:16mm;color:#fff;letter-spacing:3.2px;
-     font-size:9pt;opacity:.92}
+.cover .kick{position:absolute;left:16mm;top:16mm;color:#ecebe5;letter-spacing:3.2px;
+     font-size:9pt}
 .cover .txt{position:absolute;left:16mm;right:16mm;bottom:20mm;color:#fff}
 .cover h1{margin:0;font-size:46pt;font-weight:400;letter-spacing:6px;line-height:1.15}
-.cover .rule{width:34mm;height:1.4px;background:#fff;opacity:.85;margin:7mm 0 5mm}
-.cover .sub{font-size:11pt;opacity:.95;letter-spacing:.6px}
+.cover .rule{width:34mm;height:1.4px;background:#fff;margin:7mm 0 5mm}
+.cover .sub{font-size:11pt;color:#f3f1ea;letter-spacing:.6px}
 .cover .sub .lat{font-size:10.5pt}
 
 /* ---------- 目录 ---------- */
@@ -88,11 +88,11 @@ a{color:var(--accent)}
 .hero .no{position:absolute;left:14mm;top:11mm;color:#fff;font-size:12pt;letter-spacing:1px}
 .hero .cap{position:absolute;left:14mm;right:14mm;bottom:8mm;color:#fff}
 .hero h2{margin:0;font-size:30pt;font-weight:400;letter-spacing:4px;line-height:1.2}
-.hero .pinyin{margin-top:1.5mm;font-size:11pt;letter-spacing:1.5px;opacity:.92}
-.hero .sci{margin-top:1.5mm;font-size:11pt;opacity:.92}
-.hero .tags{position:absolute;right:14mm;top:11mm;color:#fff;font-size:9pt;text-align:right;
-     line-height:1.7;opacity:.95}
-.hero .tags i{font-style:normal;border:1px solid rgba(255,255,255,.65);border-radius:20px;
+.hero .pinyin{margin-top:1.5mm;font-size:11pt;letter-spacing:1.5px;color:#ecebe5}
+.hero .sci{margin-top:1.5mm;font-size:11pt;color:#ecebe5}
+.hero .tags{position:absolute;right:14mm;top:11mm;color:#f0eee8;font-size:9pt;text-align:right;
+     line-height:1.7}
+.hero .tags i{font-style:normal;border:1px solid #f0eee8;border-radius:20px;
      padding:1px 8px;margin-left:4px}
 .body{padding:6mm 16mm 0}
 .capline{color:var(--sub);font-size:9.5pt;padding-bottom:2.5mm;border-bottom:1px solid var(--line)}
@@ -126,16 +126,22 @@ a{color:var(--accent)}
 .slot figure img{width:100%;height:100%;object-fit:cover;display:block}
 .cap-one,.cap-two{position:absolute;left:0;right:0}
 
-/* 每页 2 张：186×124，图注叠在图上 */
-.photos.two .slot{left:12mm;width:186mm;height:124mm}
-.photos.two .s1{top:24mm}
+/* 每页 2 张：186×124 大图，图注排在图片下方的纸面上。
+   图注不再压在图里——原来白色文字叠在透明渐变上，整块被 PDF 放进了
+   透明组（/Transparency），部分阅读器在 100% 缩放时按低分辨率栅格化，
+   放大到 200% 才清晰。现在文字是实色深字、纸面底色，不进透明组。 */
+.photos.two .head{top:8mm}
+.photos.two .slot{left:12mm;width:186mm;height:auto;background:transparent;overflow:visible}
+.photos.two .s1{top:19mm}
 .photos.two .s2{top:154mm}
+.photos.two .slot figure{position:static}
+.photos.two .slot figure img{width:186mm;height:121mm;object-fit:cover}
 .photos.two .cap-one{display:none}
-.photos.two .cap-two{bottom:0;padding:16mm 6mm 5mm;color:#fff;font-size:8.8pt;line-height:1.55;
-     background:linear-gradient(180deg,rgba(0,0,0,0) 0%,rgba(0,0,0,.58) 46%,rgba(0,0,0,.84) 100%)}
-.photos.two .cap-two b{font-weight:600;font-size:9.4pt}
-.photos.two .cap-two .x{opacity:.86}
-.photos.two .cap-two .f{display:block;margin-top:1mm;opacity:.94}
+.photos.two .cap-two{position:static;padding:1.8mm 0 0;color:var(--ink);font-size:9.2pt;line-height:1.5;
+     background:none}
+.photos.two .cap-two b{font-weight:600;font-size:9.8pt}
+.photos.two .cap-two .x{color:var(--sub)}
+.photos.two .cap-two .f{display:block;margin-top:.3mm;color:var(--sub)}
 
 /* 每页 1 张：210×150 满宽，图注排在图下方（图注在图框之外，所以图框不能裁切） */
 .photos.one .slot{left:0;top:24mm;width:210mm;height:150mm;overflow:visible}
@@ -149,6 +155,22 @@ a{color:var(--accent)}
 .photos.one .cap-one .r{margin-top:5mm;padding-top:3.5mm;border-top:1px solid var(--line);
      color:var(--sub);font-size:10pt;line-height:1.7}
 .photos.one .cap-one .r b{color:var(--accent)}
+
+/* ---------- 标注页 ---------- */
+.anno{padding:16mm 12mm 0}
+.anno .head{display:flex;align-items:baseline;gap:4mm;padding-bottom:2.5mm;
+     border-bottom:1px solid var(--line)}
+.anno .head b{font-size:16pt;font-weight:400;letter-spacing:2px}
+.anno .head .py{font-size:9.5pt;color:var(--sub)}
+.anno .head .lat{font-size:10pt;color:var(--muted)}
+.anno .head .t{margin-left:auto;font-size:9.5pt;color:var(--accent);letter-spacing:1px}
+.anno img{width:100%;display:block;margin-top:6mm;background:#f7f4ee}
+.anno .legend{margin-top:5mm;display:grid;grid-template-columns:repeat(3,1fr);gap:4mm 8mm;
+     font-size:9.2pt;line-height:1.6;color:var(--sub)}
+.anno .legend div b{display:block;color:var(--ink);font-weight:600;margin-bottom:.5mm}
+.anno .note{margin-top:5mm;padding-top:3mm;border-top:1px solid var(--line);
+     font-size:9pt;line-height:1.65;color:var(--sub)}
+.anno .note b{color:var(--accent)}
 
 /* ---------- 说明页 ---------- */
 .method{padding:22mm 18mm 0}
@@ -179,6 +201,8 @@ JS = """
 function layout(){
   var n = parseInt(document.getElementById('nSel').value, 10);
   var per = parseInt(document.getElementById('perSel').value, 10);
+  var annoChk = document.getElementById('annoChk');
+  var showAnno = !annoChk || annoChk.checked;
   var total = 0, sps = 0;
   document.querySelectorAll('.sp').forEach(function(sec){
     var sp = sec.dataset.sp;
@@ -187,6 +211,9 @@ function layout(){
     sec.classList.toggle('hide', !on);
     var row = document.querySelector('.trow[data-sp="' + sp + '"]');
     if (row) row.classList.toggle('hide', !on);
+    sec.querySelectorAll('.anno').forEach(function(a){
+      a.classList.toggle('hide', !showAnno);
+    });
 
     // 照片池里的 figure 会被搬进照片页；重排前先搬回来，否则下一轮就找不到图了
     var pool = sec.querySelector('.ppool');
@@ -226,8 +253,10 @@ function layout(){
 }
 document.addEventListener('DOMContentLoaded', function(){
   var nSel = document.getElementById('nSel'), perSel = document.getElementById('perSel');
+  var annoChk = document.getElementById('annoChk');
   nSel.addEventListener('change', layout);
   perSel.addEventListener('change', layout);
+  if (annoChk) annoChk.addEventListener('change', layout);
   document.querySelectorAll('.spchk').forEach(function(c){ c.addEventListener('change', layout); });
   document.getElementById('btnAll').onclick = function(){
     document.querySelectorAll('.spchk').forEach(function(c){ c.checked = true; }); layout();
@@ -239,6 +268,7 @@ document.addEventListener('DOMContentLoaded', function(){
   var q = new URLSearchParams(location.search);
   if (q.get('n')) nSel.value = q.get('n');
   if (q.get('per')) perSel.value = q.get('per');
+  if (annoChk && q.get('anno') === '0') annoChk.checked = false;
   if (q.get('sp')) {
     var want = q.get('sp').split(',');
     document.querySelectorAll('.spchk').forEach(function(c){
@@ -293,6 +323,10 @@ def render(data, path=None):
     maxn = data["max_per"]
     total = sum(len(s["photos"]) for s in sps)
 
+    anno_path = os.path.join(OUT, "anno.json")
+    anno = json.load(open(anno_path, encoding="utf-8")) if os.path.exists(anno_path) else {}
+    has_anno = all(str(s["photos"][0]["id"]) in anno for s in sps)
+
     P = []
     # ---------- 控制条 ----------
     P.append('<div class="bar noprint">')
@@ -304,6 +338,9 @@ def render(data, path=None):
              '<option value="2" selected>2 张（大图）</option>'
              '<option value="1">1 张（特大图）</option></select></label>')
     P.append('<button class="primary" id="btnPdf">导出 PDF</button>')
+    if has_anno:
+        P.append('<label><input type="checkbox" id="annoChk" checked> '
+                 '附标注页（箭头与判别特征）</label>')
     P.append('<button id="btnAll">全选</button><button id="btnNone">清空</button>')
     P.append('<span id="summary"></span>')
     P.append('<div class="chk">')
@@ -317,16 +354,15 @@ def render(data, path=None):
 
     # ---------- 封面 ----------
     cover = next(p for s in sps for p in s["photos"] if p["id"] == data["cover_id"])
+    sci_line = ", ".join(s["k"]["sci"] for s in sps[:5]) + " …"
     P.append('<section class="page cover">'
-             '<img src="_portfolio/cover/%d.jpg" alt="">'
-             '<div class="shade"></div>'
+             '<img src="_portfolio/cover_txt.jpg" alt="">'
              '<div class="kick lat">BIRD PORTFOLIO · 2026</div>'
              '<div class="txt"><h1 class="serif">鸟片作品集</h1><div class="rule"></div>'
-             '<div class="sub">%d 种 · %d 张 · <span class="lat">Ardeola bacchus, Gallinula chloropus, '
-             'Egretta garzetta, Alcedo atthis …</span></div>'
-             '<div class="sub" style="margin-top:2mm;opacity:.8">'
+             '<div class="sub">%d 种 · %d 张 · <span class="lat">%s</span></div>'
+             '<div class="sub" style="margin-top:2mm">'
              '2026 年 12 月 · 华东湿地与城市公园 · Canon EOS 5D Mark III</div></div></section>'
-             % (cover["id"], len(sps), total))
+             % (len(sps), total, e(sci_line)))
 
     # ---------- 目录 ----------
     P.append('<section class="page toc"><h2 class="serif">目录</h2>'
@@ -353,8 +389,7 @@ def render(data, path=None):
         P.append('<div class="sp" data-sp="%s" data-zh="%s" data-py="%s" data-sci="%s">'
                  % (e(s["sp"]), e(k["zh"]), e(k.get("py", "")), e(k["sci"])))
         P.append('<section class="page">'
-                 '<div class="hero"><img src="_portfolio/img/%d.jpg" alt="%s">'
-                 '<div class="shade"></div>'
+                 '<div class="hero"><img src="_portfolio/hero/%d.jpg" alt="%s">'
                  '<div class="no lat">%02d</div>'
                  '<div class="tags">%s<i>%s</i><i>入选 <span class="cnt">%d</span> 张</i></div>'
                  '<div class="cap"><h2 class="serif">%s</h2>'
@@ -377,6 +412,36 @@ def render(data, path=None):
         P.append('</div>')
         P.append('<div class="tip"><b>野外提示　</b>%s</div>' % e(k["field_tip"]))
         P.append('</div></section>')
+
+        # 标注页：箭头 + 判别特征
+        an = anno.get(str(hero["id"]))
+        if an and an.get("calls"):
+            P.append('<section class="page anno">'
+                     '<div class="head"><b class="serif">%s</b><span class="py">%s</span>'
+                     '<span class="lat">%s</span>'
+                     '<span class="t">识别位置与判别特征</span></div>'
+                     '<img src="_portfolio/anno/%d.jpg" alt="%s 标注图" loading="lazy">'
+                     % (e(k["zh"]), e(k.get("py", "")), e(k["sci"]), hero["id"], e(k["zh"])))
+            P.append('<div class="legend">')
+            P.append('<div><b>四角折线</b>识别位置：鸟的检测框</div>')
+            P.append('<div><b>黄圈 / 蓝圈</b>识别位置：眼与喙（关键点模型）</div>')
+            P.append('<div><b>引线与标签</b>判别关键特征：AI 裁决依据</div>')
+            P.append('</div>')
+            P.append('<div class="note">')
+            P.append('<b>读图　</b>箭头落点先按「头→尾」轴的几何比例推算，'
+                     '再吸附到图上真正符合该颜色的羽色区域，所以标签写「白色胁斑」，'
+                     '箭头就落在胁部那块白斑上。')
+            miss = [c["text"] for c in an["calls"]
+                    if c.get("color_check") and not c["color_check"]["ok"]]
+            if miss:
+                P.append('本张有 %d 条引线的落点颜色与文字不完全一致（%s），'
+                         '属细窄或逆光特征，位置仅供参考。'
+                         % (len(miss), "、".join(miss)))
+            if an.get("skipped"):
+                P.append('未画箭头的特征（行为、生境或体型描述）：%s。'
+                         % "、".join(an["skipped"]))
+            P.append('</div></section>')
+
         # 照片池：照片页由 JS 按「每页图片数」现场拼
         P.append('<div class="ppool">%s</div>'
                  % "".join(figure_html(p) for p in s["photos"][1:]))

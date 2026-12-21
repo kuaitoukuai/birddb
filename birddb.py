@@ -896,6 +896,7 @@ def cmd_group(args):
     rows = [tuple(r) for r in con.execute("""
         SELECT id, dir, shot_at FROM photos
         WHERE status='bird' AND shot_at IS NOT NULL AND group_id IS NULL
+          AND online=1
         ORDER BY shot_at, dir, id""")]
 
     if not rows:

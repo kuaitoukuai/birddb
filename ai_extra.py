@@ -250,7 +250,7 @@ def process(con, cfg, row, args, stat, lock, siblings=None):
         if gid:
             con.execute("""UPDATE photos SET ai_age=COALESCE(ai_age,?), ai_age_conf=COALESCE(ai_age_conf,?),
                            ai_sex=COALESCE(ai_sex,?), ai_sex_conf=COALESCE(ai_sex_conf,?)
-                           WHERE group_id=? AND status='bird'
+                           WHERE group_id=? AND status='bird' AND online=1
                              AND IFNULL(ai_age,'')='' AND IFNULL(ai_sex,'')=''""",
                         (age, fnum("age_conf"), sex, fnum("sex_conf"), gid))
     con.commit()

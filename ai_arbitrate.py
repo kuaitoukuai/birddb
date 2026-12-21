@@ -215,7 +215,7 @@ def pick_groups(con, args):
     但 G5 那种「仲裁记录 ok=1 却 species_zh=NULL」的组会永远算作未完成。
     现在改为：以 bird_arbitration 里最近一次 ok=1 且 species_zh 非空为「已完成」。
     """
-    where = ["p.status='bird'", "p.group_id IS NOT NULL"]
+    where = ["p.status='bird'", "p.group_id IS NOT NULL", "p.online=1"]
     if args.scope == "disagree":
         where.append("p.species_ens_agree = 0")
     if args.group:
@@ -421,7 +421,7 @@ def process_group(con, cfg, gid, args, stat):
                      species_ai2_alt=?, species_ai2_reason=?, species_ai2_feat=?,
                      species_ai2_at=?, species_ai2_run=?, species_ai2_vote=?,
                      species_ai2_stab=?
-                   WHERE group_id=? AND status='bird'""",
+                   WHERE group_id=? AND status='bird' AND online=1""",
                 (zh or None, conf, sci or None, en or None,
                  json.dumps(data.get("alternatives") or [], ensure_ascii=False),
                  data.get("reason"),

@@ -263,7 +263,7 @@ def process(con, cfg, row, args, stat, lock, sibs):
                          ai_resident=COALESCE(ai_resident,?),
                          ai_protect=COALESCE(ai_protect,?),
                          ai_rarity=COALESCE(ai_rarity,?)
-                       WHERE group_id=? AND status='bird' AND IFNULL(ai_extra2_at,'')=''""",
+                       WHERE group_id=? AND status='bird' AND online=1 AND IFNULL(ai_extra2_at,'')=''""",
                     (res, pro, rar, gid))
     con.commit()
     with lock:

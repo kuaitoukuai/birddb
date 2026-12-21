@@ -39,6 +39,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=5)
     ap.add_argument("--per", type=int, default=2, choices=(1, 2), help="每页图片数")
+    ap.add_argument("--anno", type=int, default=1, choices=(0, 1), help="是否附标注页")
     ap.add_argument("--species", default="")
     ap.add_argument("--out", default=os.path.join(HERE, "作品集.pdf"))
     ap.add_argument("--html", default=os.path.join(HERE, "作品集.html"))
@@ -62,6 +63,10 @@ def main():
 
         pg.evaluate("n => { document.getElementById('nSel').value = String(n); }", args.n)
         pg.evaluate("p => { document.getElementById('perSel').value = String(p); }", args.per)
+        pg.evaluate("""a => {
+            const c = document.getElementById('annoChk');
+            if (c) c.checked = !!a;
+        }""", args.anno)
         if args.species:
             want = {s.strip() for s in args.species.split(",") if s.strip()}
             pg.evaluate("""(want) => {

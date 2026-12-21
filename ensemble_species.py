@@ -110,7 +110,7 @@ def main():
     q = """SELECT id,name,species_bt,species_bt_top3,species_bt_p,
                   species_alt,species_alt_p,species_alt_top3,species_ai,species_l14,
                   species_final,status,online
-           FROM photos WHERE status='bird'"""
+           FROM photos WHERE status='bird' AND online=1"""
     if args.only_new:
         q += " AND processed_at > '%s'" % args.only_new.replace("'", "")
     rows = [dict(r) for r in con.execute(q)]
