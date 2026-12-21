@@ -1,4 +1,4 @@
-# ===== 鸟片库 版本管理忽略清单 =====
+﻿# ===== 鸟片库 版本管理忽略清单 =====
 # 设计原则：只纳入「代码 + 文档 + 小配置」，绝不纳入照片与模型权重。
 # 这个仓库要能 clone 到任何机器后跑起来，但不需要带着 2.8 GB 素材。
 
@@ -54,3 +54,8 @@ _show_detail.miora
 .idea/
 Thumbs.db
 desktop.ini
+
+# ===== Rust build artifacts =====
+rust-birddb/target/
+**/target/
+
