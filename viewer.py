@@ -42,6 +42,7 @@ import cv2
 from flask import Flask, request, jsonify, send_file, Response
 
 import birddb
+import species_calendar as SC
 from _version import VERSION, COMPONENTS
 
 app = Flask(__name__)
@@ -991,6 +992,64 @@ def api_report():
     }
     c.close()
     return jsonify(out)
+
+
+@app.route("/api/calendar")
+def api_calendar():
+    """物种 × 日期拍摄时间表（数据实时从当前 DB 计算，不缓存）"""
+    try:
+        return jsonify(SC.build_calendar(DB))
+    except Exception as e:
+        return jsonify({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}), 500
+
+
+@app.route("/api/calendar.csv")
+def api_calendar_csv():
+    kind = (request.args.get("kind") or "matrix").strip()
+    if kind not in ("matrix", "date_detail", "date_summary", "species_summary"):
+        kind = "matrix"
+    try:
+        data = SC.build_calendar(DB)
+        fn, payload = SC.csv_bytes(data, kind)
+    except Exception as e:
+        return Response("导出失败：%s" % e, status=500, mimetype="text/plain")
+    return Response(payload, content_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": "attachment; filename*=UTF-8''%s"
+                                                     % urllib.parse.quote(fn)})
+
+
+@app.route("/api/calendar.xlsx")
+def api_calendar_xlsx():
+    import tempfile
+    try:
+        data = SC.build_calendar(DB)
+        fd, tmp = tempfile.mkstemp(suffix=".xlsx", prefix="species_calendar_")
+        os.close(fd)
+        try:
+            SC.write_workbook(data, tmp)
+            with open(tmp, "rb") as f:
+                payload = f.read()
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        fn = "物种日期时间表_%s.xlsx" % SC.stamp_for(data)
+        return Response(payload,
+                        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": "attachment; filename*=UTF-8''%s"
+                                                         % urllib.parse.quote(fn)})
+    except Exception as e:
+        return Response("导出失败：%s" % e, status=500, mimetype="text/plain")
+
+
+@app.route("/api/calendar.html")
+def api_calendar_html():
+    try:
+        data = SC.build_calendar(DB)
+        return Response(SC.render_html(data), mimetype="text/html")
+    except Exception as e:
+        return Response("生成失败：%s" % e, status=500, mimetype="text/html")
 
 
 @app.route("/api/stats")

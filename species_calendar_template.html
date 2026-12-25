@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{
+  --bg:#0e1014; --bg2:#12161d; --card:#161a22; --fg:#e6e8ee; --fg2:#a7b1c2; --fg3:#7b879b;
+  --bd:#232b39; --bd2:#2c3646; --btn:#1e2532; --btnh:#28313f; --acc:#3d7eff; --acc2:#7fd1a8;
+  --warn:#ffd166; --bad:#f87171; --muted:#68758a; --shadow:#0008;
+}
+body.light{
+  --bg:#f5f7fb; --bg2:#ffffff; --card:#ffffff; --fg:#182032; --fg2:#4d5a70; --fg3:#7a879c;
+  --bd:#e2e7f0; --bd2:#d4dce9; --btn:#eef2f8; --btnh:#e3e9f3; --acc:#2563eb; --acc2:#0f8a5f;
+  --warn:#9a6700; --bad:#b91c1c; --muted:#94a0b4; --shadow:#0002;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);font:13px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+     transition:background .2s,color .2s}
+#wrap{max-width:1500px;margin:0 auto;padding:22px 24px 36px}
+header{display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+h1{font-size:24px;line-height:1.25;margin:0 0 4px;letter-spacing:.5px}
+.sub{color:var(--fg3);font-size:12.5px;line-height:1.7}
+.sub b{color:var(--fg2);font-weight:600}
+.actions{margin-left:auto;display:flex;gap:8px;align-items:center}
+button{background:var(--btn);color:var(--fg);border:1px solid var(--bd2);border-radius:7px;
+       padding:5px 12px;font-size:12px;cursor:pointer;transition:background .12s}
+button:hover{background:var(--btnh)}
+button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px}
+.stat{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px 13px}
+.stat .v{font-size:21px;font-weight:700;letter-spacing:.3px;line-height:1.25}
+.stat .l{font-size:11px;color:var(--fg3);margin-top:2px}
+.stat.accent .v{color:var(--acc2)}
+.stat.warn .v{color:var(--warn)}
+.panel{background:var(--bg2);border:1px solid var(--bd);border-radius:12px;overflow:hidden;box-shadow:0 8px 30px var(--shadow)}
+.toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:11px 14px;border-bottom:1px solid var(--bd)}
+.tabs{display:flex;border:1px solid var(--bd2);border-radius:8px;overflow:hidden}
+.tabs button{border:0;border-radius:0;padding:5px 16px;background:var(--btn);color:var(--fg2)}
+.tabs button+button{border-left:1px solid var(--bd2)}
+.tabs button.on{background:var(--acc);color:#fff}
+input[type=search]{background:var(--bg);color:var(--fg);border:1px solid var(--bd2);border-radius:7px;
+                   padding:5px 10px;font-size:12px;outline:none;min-width:190px}
+input[type=search]:focus{border-color:var(--acc)}
+.check{display:flex;align-items:center;gap:5px;color:var(--fg2);font-size:12px;cursor:pointer;user-select:none}
+.check input{accent-color:var(--acc)}
+.hint{margin-left:auto;color:var(--fg3);font-size:11.5px}
+#view{padding:14px}
+.scroll{overflow:auto;max-height:calc(100vh - 290px);border:1px solid var(--bd);border-radius:9px}
+.scroll::-webkit-scrollbar{width:10px;height:10px}
+.scroll::-webkit-scrollbar-thumb{background:var(--bd2);border-radius:6px}
+table.matrix{border-collapse:separate;border-spacing:0;min-width:100%;font-size:12px}
+table.matrix th,table.matrix td{padding:6px 7px;border-bottom:1px solid var(--bd);border-right:1px solid var(--bd);
+                                 text-align:center;white-space:nowrap}
+table.matrix th{background:#182234;color:#dbe7ff;font-weight:600;font-size:11px;position:sticky;top:0;z-index:2;height:36px}
+body.light table.matrix th{background:#eaf0fb;color:#1e3a5f}
+table.matrix th.sp,table.matrix td.sp{position:sticky;left:0;z-index:3;text-align:left;background:var(--card);min-width:104px}
+table.matrix th.sp{z-index:4;background:#182234}
+body.light table.matrix th.sp{background:#eaf0fb}
+table.matrix td.sp{font-weight:600;color:var(--fg);cursor:default}
+table.matrix tbody tr:hover td.sp{color:var(--acc2)}
+table.matrix td.cell{cursor:default;font-variant-numeric:tabular-nums;min-width:54px}
+table.matrix td.cell.zero{color:var(--muted);background:transparent}
+table.matrix td.cell.has:hover{outline:2px solid var(--acc);outline-offset:-2px}
+table.matrix td.tot{font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums}
+table.matrix tfoot td{background:var(--card);font-weight:700;position:sticky;bottom:0;z-index:2;
+                       border-top:1px solid var(--bd2);border-bottom:0}
+table.matrix tfoot td.sp{z-index:3}
+.numsep{margin:0 5px;color:var(--muted)}
+.days{display:flex;flex-direction:column;gap:10px}
+.day{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:11px 14px}
+.day.nobird{opacity:.6}
+.dayhead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:7px}
+.day .date{font-size:17px;font-weight:700;letter-spacing:.4px;font-variant-numeric:tabular-nums}
+.day .wd{font-size:11px;color:var(--fg3);font-weight:400;margin-left:6px}
+.day .nums{color:var(--fg2);font-size:12px}
+.day .nums b{color:var(--fg);font-size:13px}
+.day .nums .muted{color:var(--fg3);margin-left:8px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:7px;background:var(--btn);border:1px solid var(--bd2);
+      border-radius:999px;padding:3px 10px 3px 11px;font-size:12px;line-height:1.6}
+.chip b{font-weight:600;color:var(--fg)}
+.chip i{font-style:normal;color:var(--acc2);font-weight:700;font-variant-numeric:tabular-nums}
+.chip.unknown{background:transparent;border-style:dashed;border-color:var(--bd2);color:var(--fg3)}
+.chip.unknown i{color:var(--warn)}
+.chip:hover{border-color:var(--acc)}
+.emptyday{color:var(--fg3);font-size:12px;font-style:italic;padding:3px 2px}
+.none{padding:50px 20px;text-align:center;color:var(--fg3);font-size:13px}
+.legend{display:flex;align-items:center;gap:7px;color:var(--fg3);font-size:11px;margin-top:9px;justify-content:flex-end}
+.legend .grad{width:120px;height:9px;border-radius:5px;background:linear-gradient(90deg,#dbeafe,#3d7eff 60%,#1d4ed8)}
+body.light .legend .grad{background:linear-gradient(90deg,#e8f0fe,#3d7eff 60%,#1d4ed8)}
+footer{margin-top:14px;color:var(--fg3);font-size:11.5px;line-height:1.8}
+footer code{background:var(--btn);border:1px solid var(--bd);border-radius:4px;padding:1px 5px;font-size:11px}
+@media (max-width:720px){
+  #wrap{padding:14px 10px 26px}
+  h1{font-size:19px}
+  .hint{display:none}
+  .scroll{max-height:none}
+}
+@media print{
+  body{background:#fff;color:#111}
+  #wrap{max-width:none;padding:0}
+  .toolbar,.actions,.legend{display:none}
+  .panel{box-shadow:none;border:0}
+  .scroll{max-height:none;overflow:visible;border:0}
+  .stat,.day{break-inside:avoid}
+  table.matrix th{position:static;background:#eee!important;color:#111!important}
+  table.matrix td.sp,table.matrix tfoot td{position:static}
+  .day{background:#fff}
+  .chip{background:#f5f5f5}
+}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <header>
+    <div>
+      <h1>🐦 物种拍摄时间表</h1>
+      <div class="sub" id="sub"></div>
+    </div>
+    <div class="actions">
+      <button id="themeBtn" title="切换亮色 / 深色">☀ 亮色</button>
+    </div>
+  </header>
+  <section class="stats" id="stats"></section>
+  <div class="panel">
+    <div class="toolbar">
+      <div class="tabs">
+        <button data-tab="species" class="on">按物种 × 日期</button>
+        <button data-tab="date">按日期 × 物种</button>
+      </div>
+      <input id="q" type="search" placeholder="搜索物种名" autocomplete="off">
+      <label class="check"><input type="checkbox" id="onlyBird" checked> 隐藏无有鸟照片的日期</label>
+      <span class="hint" id="hint"></span>
+    </div>
+    <div id="view"></div>
+  </div>
+  <footer id="foot"></footer>
+</div>
+<script>
+const DATA = __DATA__;
+(function(){
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const fmt = n => (n==null?'—':Number(n).toLocaleString('zh-CN'));
+  const state = {tab:'species', q:'', onlyBird:true};
+  const WD = ['周日','周一','周二','周三','周四','周五','周六'];
+  function weekday(d){
+    const x = new Date(d + 'T00:00:00');
+    return isNaN(x.getTime()) ? '' : WD[x.getDay()];
+  }
+  const S = DATA.summary;
+  const D = DATA.dates;
+  const MAXC = Math.max(1, ...DATA.species.flatMap(s => s.counts));
+  const MAXD = Math.max(1, ...DATA.by_date.map(d => d.valid));
+
+  function renderHead(){
+    $('sub').innerHTML =
+      '数据库 <b>' + esc(DATA.db) + '</b> · 生成于 ' + esc(DATA.generated_at) +
+      ' · 口径：在线（online=1）有鸟照片，物种取 <b>AI 连拍裁决（species_ai2）</b>；' +
+      '「无法判断」不计入物种，单独记为未识别。';
+    const tiles = [
+      ['物种数', fmt(S.n_species), ''],
+      ['有效物种照片', fmt(S.valid_photos), 'accent'],
+      ['有鸟照片', fmt(S.bird_photos), ''],
+      ['有鸟拍摄日', fmt(S.n_bird_dates) + ' / ' + fmt(S.n_dates), ''],
+      ['无法判断', fmt(S.unresolved_photos), 'warn'],
+      ['有效日期范围', D.length ? D[0].slice(5) + ' ~ ' + D[D.length-1].slice(5) : '—', ''],
+    ];
+    $('stats').innerHTML = tiles.map(function(t){
+      return '<div class="stat '+t[2]+'"><div class="v">'+t[1]+'</div><div class="l">'+esc(t[0])+'</div></div>';
+    }).join('');
+    $('foot').innerHTML =
+      '数据口径：online=1 且 status=\'bird\'；物种 = <code>species_ai2</code>（AI 连拍裁决），空值 /「无法判断」不计入物种；' +
+      '日期 = EXIF shot_at 前 10 位；张数 = 一条在线有鸟记录（一张照片）。<br>' +
+      '本页由 <code>species_calendar.py</code> 生成，库内对应 SQL 视图 <code>v_species_date</code> / <code>v_date_species</code>；' +
+      '数据快照 ' + esc(DATA.generated_at) + '。';
+  }
+
+  function cellHtml(v){
+    if(!v) return '<td class="cell zero" title="0 张">·</td>';
+    const t = 0.14 + 0.82 * Math.pow(v / MAXC, 0.55);
+    const fg = t > 0.55 ? '#fff' : 'var(--fg)';
+    return '<td class="cell has" style="background:rgba(61,126,255,'+(t*0.9).toFixed(3)+');color:'+fg+'" title="'+fmt(v)+' 张">'+fmt(v)+'</td>';
+  }
+
+  function renderSpecies(){
+    const q = state.q.trim().toLowerCase();
+    const rows = DATA.species.filter(s => !q || s.name.toLowerCase().includes(q));
+    if(!rows.length){ $('view').innerHTML = '<div class="none">没有匹配的物种。换个关键词试试。</div>'; return; }
+    const head = '<div class="scroll"><table class="matrix"><thead><tr>' +
+      '<th class="sp">物种</th><th>总张数</th><th>拍摄<br>天数</th><th>首拍</th><th>末拍</th>' +
+      D.map(function(d){ return '<th title="'+d+'">'+d+'</th>'; }).join('') +
+      '</tr></thead><tbody>';
+    let body = '';
+    rows.forEach(function(s, idx){
+      body += '<tr><td class="sp" title="'+esc(s.name)+'">'+esc(s.name)+'</td>' +
+        '<td class="tot">'+fmt(s.total)+'</td><td>'+s.n_dates+'</td><td>'+esc(s.first||'')+'</td><td>'+esc(s.last||'')+'</td>' +
+        s.counts.map(cellHtml).join('') + '</tr>';
+    });
+    const totals = D.map(function(_, i){ return DATA.species.reduce(function(a,s){ return a+s.counts[i]; }, 0); });
+    const foot = '<tfoot><tr><td class="sp">合计</td><td>'+fmt(S.valid_photos)+'</td><td>'+D.length+'</td><td>'+esc(D[0]||'')+'</td><td>'+esc(D[D.length-1]||'')+'</td>' +
+      totals.map(function(v){ return '<td>'+fmt(v)+'</td>'; }).join('') + '</tr></tfoot>';
+    const tip = '<div class="legend"><span>照片张数</span><span>少</span><span class="grad"></span><span>多</span></div>';
+    $('view').innerHTML = head + body + '</tbody>' + foot + '</table></div>' + tip;
+    $('hint').textContent = '显示 ' + rows.length + ' / ' + DATA.species.length + ' 个物种 · ' + D.length + ' 个有效物种日期';
+  }
+
+  function chip(sp){
+    return '<span class="chip" title="'+esc(sp.name)+'：'+fmt(sp.count)+' 张"><b>'+esc(sp.name)+'</b><i>'+fmt(sp.count)+'</i></span>';
+  }
+
+  function renderDates(){
+    const q = state.q.trim().toLowerCase();
+    let rows = DATA.by_date.slice();
+    if(state.onlyBird) rows = rows.filter(d => d.birds > 0);
+    if(q){
+      rows = rows.map(function(d){
+        const hitDate = d.date.toLowerCase().includes(q) || weekday(d.date).includes(q);
+        const hitSpecies = d.species.filter(s => s.name.toLowerCase().includes(q));
+        if(!hitDate && !hitSpecies.length) return null;
+        const copy = Object.assign({}, d);
+        copy.species = hitDate ? d.species : hitSpecies;
+        return copy;
+      }).filter(Boolean);
+    }
+    if(!rows.length){ $('view').innerHTML = '<div class="none">没有匹配的日期或物种。' + (state.onlyBird ? '可取消「隐藏无有鸟照片的日期」看看无鸟的拍摄日。' : '') + '</div>'; return; }
+    const html = '<div class="days">' + rows.map(function(d){
+      const chips = d.species.map(chip);
+      const unknown = d.unresolved > 0 ? '<span class="chip unknown" title="有鸟照片但物种无法判断，不计入物种数"><b>无法判断</b><i>'+fmt(d.unresolved)+'</i></span>' : '';
+      const none = !d.species.length && !d.unresolved ? '<span class="emptyday">—（无有鸟照片）</span>'
+                 : (!d.species.length ? '<span class="emptyday">仅无法判断，未识别到物种</span>' : '');
+      return '<section class="day'+(d.birds?'':' nobird')+'">' +
+        '<div class="dayhead"><div class="date">'+esc(d.date)+'<span class="wd">'+weekday(d.date)+'</span></div>' +
+        '<div class="nums"><b>'+fmt(d.valid)+'</b> 张有效物种 · <b>'+d.n_species+'</b> 种' +
+        '<span class="muted">有鸟 '+fmt(d.birds)+' 张 · 无法判断 '+fmt(d.unresolved)+' 张 · 当天在线 '+fmt(d.photos)+' 张</span></div></div>' +
+        '<div class="chips">'+chips.join('')+unknown+none+'</div></section>';
+    }).join('') + '</div>';
+    $('view').innerHTML = html;
+    $('hint').textContent = '显示 ' + rows.length + ' / ' + DATA.by_date.length + ' 个拍摄日 · 张数为照片数';
+  }
+
+  function render(){
+    document.querySelectorAll('.tabs button').forEach(function(b){ b.classList.toggle('on', b.dataset.tab === state.tab); });
+    $('q').placeholder = state.tab === 'species' ? '搜索物种名' : '搜索物种 / 日期';
+    if(state.tab === 'species') renderSpecies(); else renderDates();
+  }
+
+  document.querySelectorAll('.tabs button').forEach(function(b){
+    b.onclick = function(){ state.tab = b.dataset.tab; state.q = ''; $('q').value = ''; render(); };
+  });
+  $('q').addEventListener('input', function(){ state.q = this.value || ''; render(); });
+  $('onlyBird').addEventListener('change', function(){ state.onlyBird = this.checked; render(); });
+  $('themeBtn').onclick = function(){
+    document.body.classList.toggle('light');
+    this.textContent = document.body.classList.contains('light') ? '🌙 深色' : '☀ 亮色';
+  };
+  renderHead();
+  render();
+})();
+</script>
+</body>
+</html>

@@ -9,16 +9,17 @@
 
 把「选鸟片」从一次性脚本变成**可累积的资产**：每张照片只分析一次，之后所有筛选、导出、统计都走数据库。
 
-- 单文件 SQLite：`鸟片库.db`（**13360 条 / 在线 11026 / 有鸟 5861**，44 MB）
-- Z 盘照片目录**按 EXIF 拍摄日期整理**（11 个日期目录），内部重复已清零
-- AI 判断覆盖：**七维 4246/4246（100%）、生态美学 4246/4246（100%）**
-- 连拍组 **580** · 有效物种 **36** · 知识库 54 物种 / 652 案例
+- 单文件 SQLite：`鸟片库.db`（**21748 条 / 在线 16491 / 有鸟 9106**，74 MB）
+- Z 盘照片目录**按 EXIF 拍摄日期整理**（19 个日期目录 + `_未分类`），内部重复已清零
+- AI 判断覆盖：**七维 9106/9106（100%）、生态美学 9106/9106（100%）**
+- 连拍组 **1259** · 有效物种 **54** · 知识库 72 物种 / 1239 案例
+- 物种拍摄时间表：**按物种×日期 / 按日期×物种**（查看器 📅 时间表 + SQL 视图 + CSV/XLSX/HTML，v3.6.0）
 - 一条命令导入一整张卡，**已处理过的自动跳过**（3143 张重扫 2.5 秒）
 - 人工决策（入选/剔除/物种）写进库，导出可 1:1 还原
 
 ---
 
-## 常用命令速查（v3.5.0）
+## 常用命令速查（v3.6.0）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -33,6 +34,8 @@ PYTHONIOENCODING=utf-8 "$PY" viewer.py --port 8765   # 打开查看器
 PYTHONIOENCODING=utf-8 "$PY" export_best.py          # 每组最佳帧（282 张）
 PYTHONIOENCODING=utf-8 "$PY" make_guide.py           # 物种图鉴 HTML
 PYTHONIOENCODING=utf-8 "$PY" timeline.py --html      # 时间线图表
+PYTHONIOENCODING=utf-8 "$PY" species_calendar.py build --out-dir "../望远镜2026.12.10"  # 物种×日期时间表（CSV/XLSX/HTML）
+PYTHONIOENCODING=utf-8 "$PY" species_calendar.py summary  # 终端看两张时间表摘要
 PYTHONIOENCODING=utf-8 "$PY" protect_check.py --csv  # 保护物种清单
 
 # —— 数据维护 ——

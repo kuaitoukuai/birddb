@@ -4,8 +4,8 @@
 版本号规则见 CHANGELOG.md 第一节。
 """
 PROJECT = "鸟片库 · 拍鸟照片整理流水线"
-VERSION = "3.5.0"
-RELEASE_DATE = "2026-12-15"
+VERSION = "3.6.0"
+RELEASE_DATE = "2026-12-25"
 SCHEMA_VERSION = 9          # 见 CHANGELOG.md「数据库 schema 版本对照」
 STATUS = "stable"           # stable | rc | dev
 
@@ -13,7 +13,8 @@ STATUS = "stable"           # stable | rc | dev
 COMPONENTS = {
     # ---- 核心 ----
     "birddb.py": "2.3.0",          # schema v10：sha256/md5/phash/aperture（v3.4.0）
-    "viewer.py": "3.0.0",          # 拆 static/ + meta 缓存 + 查表展示
+    "viewer.py": "3.1.0",          # 拆 static/ + meta 缓存 + 查表展示 + 物种时间表 API/UI（v3.6.0）
+    "species_calendar.py": "1.0.0", # 新增：物种×日期时间表 + SQL 视图 + CSV/XLSX/HTML 导出
     "release.py": "1.1.0",         # 组件版本漂移检查
     "pipeline.py": "1.2.0",        # 完成判据修正 + retry-failed + failures
     # ---- AI 判断 ----

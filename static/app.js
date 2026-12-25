@@ -515,6 +515,10 @@ stage.addEventListener('dblclick', e=>{
 document.addEventListener('keydown', e=>{
   const tag = (e.target.tagName||'').toLowerCase();
   if(tag==='input' || tag==='select' || tag==='textarea') return;
+  if($('calendar').classList.contains('show')){
+    if(e.key==='Escape'){ $('calendar').classList.remove('show'); e.preventDefault(); }
+    return;
+  }
   if(!$('lb').classList.contains('show')){
     if(e.key==='ArrowRight'){ e.preventDefault(); goPage(S.page+1); }
     if(e.key==='ArrowLeft'){ e.preventDefault(); goPage(S.page-1); }
@@ -853,6 +857,177 @@ async function openReport(){
 $('btn_report').onclick = openReport;
 $('report_close').onclick = ()=>{ $('report').classList.remove('show'); };
 $('report').addEventListener('click', e=>{ if(e.target.id==='report') $('report').classList.remove('show'); });
+
+/* ---------------- 物种拍摄时间表（v3.6 新增） ---------------- */
+let CAL = null;
+let CAL_STATE = {tab:'species', q:'', onlyBird:true};
+const CAL_WD = ['周日','周一','周二','周三','周四','周五','周六'];
+function calFmt(n){ return (n==null) ? '—' : Number(n).toLocaleString('zh-CN'); }
+function calWeekday(d){
+  const x = new Date(d + 'T00:00:00');
+  return isNaN(x.getTime()) ? '' : CAL_WD[x.getDay()];
+}
+
+async function openCalendar(){
+  $('calendar').classList.add('show');
+  $('calendarBody').innerHTML = '<div class="cal-none">加载中…</div>';
+  try {
+    const r = await fetch('/api/calendar', {cache:'no-store'});
+    const d = await r.json();
+    if(!d.ok) throw new Error(d.msg || '加载失败');
+    CAL = d;
+    CAL_STATE.q = '';
+    $('cal_q').value = '';
+    renderCalendar();
+  } catch(e){
+    $('calendarBody').innerHTML = '<div class="cal-err">加载失败：' + esc(e.message || e) + '</div>';
+  }
+}
+
+function renderCalendar(){
+  if(!CAL) return;
+  const d = CAL, s = d.summary;
+  $('calendar_sub').textContent = s.n_species + ' 物种 · ' + calFmt(s.valid_photos) + ' 张有效物种 · ' +
+    s.n_valid_dates + ' 个有效日期 · ' + calFmt(s.bird_photos) + ' 张有鸟 / ' + s.n_bird_dates + ' 天';
+  document.querySelectorAll('.cal-tabs button').forEach(b=>{
+    b.classList.toggle('on', b.dataset.calTab === CAL_STATE.tab);
+  });
+  $('cal_q').placeholder = CAL_STATE.tab === 'species' ? '搜索物种名' : '搜索物种 / 日期';
+  if(CAL_STATE.tab === 'species') renderCalendarSpecies(d);
+  else renderCalendarDates(d);
+}
+
+function renderCalendarSpecies(d){
+  const q = (CAL_STATE.q || '').trim().toLowerCase();
+  const rows = d.species.filter(x => !q || x.name.toLowerCase().includes(q));
+  if(!rows.length){
+    $('calendarBody').innerHTML = '<div class="cal-none">没有匹配的物种。换个关键词试试。</div>';
+    $('calHint').textContent = '显示 0 / ' + d.species.length + ' 个物种';
+    return;
+  }
+  const dates = d.dates;
+  const maxCell = Math.max(1, ...d.species.flatMap(x => x.counts));
+  let h = '<div class="cal-scroll"><table class="cal-matrix"><thead><tr>' +
+    '<th class="sp">物种</th><th>总张数</th><th>拍摄<br>天数</th><th>首拍</th><th>末拍</th>' +
+    dates.map(x => '<th><a href="#" class="cal-date-link" data-cal-date="'+esc(x)+'" title="筛选 '+esc(x)+' 的有鸟照片">'+esc(x)+'</a></th>').join('') +
+    '</tr></thead><tbody>';
+  rows.forEach(sp=>{
+    const cells = sp.counts.map((v,i)=>{
+      const dt = dates[i];
+      if(!v) return '<td class="cell zero" title="'+esc(sp.name)+' · '+esc(dt)+' · 0 张">·</td>';
+      const t = 0.14 + 0.82 * Math.pow(v / maxCell, 0.55);
+      const fg = t > 0.55 ? '#fff' : 'var(--fg)';
+      return '<td class="cell has" style="background:rgba(61,126,255,'+(t*0.9).toFixed(3)+');color:'+fg+'" ' +
+        'data-cal-sp="'+esc(sp.name)+'" data-cal-date="'+esc(dt)+'" ' +
+        'title="'+esc(sp.name)+' · '+esc(dt)+' · '+calFmt(v)+' 张（点击筛选）">'+v+'</td>';
+    }).join('');
+    h += '<tr><td class="sp"><a href="#" data-cal-sp="'+esc(sp.name)+'" title="筛选该物种全部照片">'+esc(sp.name)+'</a></td>' +
+      '<td class="tot">'+calFmt(sp.total)+'</td><td>'+sp.n_dates+'</td>' +
+      '<td class="cal-date">'+esc(sp.first||'')+'</td><td class="cal-date">'+esc(sp.last||'')+'</td>' + cells + '</tr>';
+  });
+  const totals = dates.map((_,i)=> d.species.reduce((a,sp)=>a+sp.counts[i], 0));
+  h += '</tbody><tfoot><tr><td class="sp">合计</td><td>'+calFmt(d.summary.valid_photos)+'</td><td>'+dates.length+'</td>' +
+    '<td class="cal-date">'+esc(dates[0]||'')+'</td><td class="cal-date">'+esc(dates[dates.length-1]||'')+'</td>' +
+    totals.map(v=>'<td>'+calFmt(v)+'</td>').join('') + '</tr></tfoot></table></div>' +
+    '<div class="cal-legend"><span>照片张数</span><span>少</span><span class="grad"></span><span>多</span>' +
+    '<span style="margin-left:8px">点格子→主界面筛选该物种当天照片；点物种/日期→按物种/日期筛选</span></div>';
+  $('calendarBody').innerHTML = h;
+  $('calHint').textContent = '显示 ' + rows.length + ' / ' + d.species.length + ' 个物种 · ' + dates.length + ' 个有效物种日期 · 张数=照片';
+}
+
+function renderCalendarDates(d){
+  const q = (CAL_STATE.q || '').trim().toLowerCase();
+  let rows = d.by_date.slice();
+  if(CAL_STATE.onlyBird) rows = rows.filter(x => x.birds > 0);
+  if(q){
+    rows = rows.map(dd=>{
+      const hitDate = dd.date.toLowerCase().includes(q) || calWeekday(dd.date).includes(q);
+      const hitSpecies = dd.species.filter(x => x.name.toLowerCase().includes(q));
+      if(!hitDate && !hitSpecies.length) return null;
+      const cp = Object.assign({}, dd);
+      cp.species = hitDate ? dd.species : hitSpecies;
+      return cp;
+    }).filter(Boolean);
+  }
+  if(!rows.length){
+    $('calendarBody').innerHTML = '<div class="cal-none">没有匹配的日期或物种。' +
+      (CAL_STATE.onlyBird ? '可取消「隐藏无有鸟照片的日期」看看无鸟的拍摄日。' : '') + '</div>';
+    $('calHint').textContent = '显示 0 / ' + d.by_date.length + ' 个拍摄日';
+    return;
+  }
+  const h = '<div class="cal-days">' + rows.map(dd=>{
+    const chips = dd.species.map(sp=>'<button class="cal-chip" data-cal-sp="'+esc(sp.name)+'" data-cal-date="'+esc(dd.date)+'" ' +
+      'title="筛选 '+esc(sp.name)+' 在 '+esc(dd.date)+' 的照片"><b>'+esc(sp.name)+'</b><i>'+calFmt(sp.count)+'</i></button>').join('');
+    const unknown = dd.unresolved > 0 ? '<span class="cal-chip unknown" title="有鸟但无法判断物种，不计入物种数"><b>无法判断</b><i>'+calFmt(dd.unresolved)+'</i></span>' : '';
+    const none = (!dd.species.length && !dd.unresolved) ? '<span class="cal-empty">—（无有鸟照片）</span>'
+               : (!dd.species.length ? '<span class="cal-empty">仅无法判断，未识别到物种</span>' : '');
+    return '<section class="cal-day'+(dd.birds?'':' nobird')+'"><div class="cal-dayhead">' +
+      '<button class="cal-date-btn" data-cal-date="'+esc(dd.date)+'" title="筛选这一天全部有鸟照片">'+esc(dd.date)+'</button>' +
+      '<span class="cal-wd">'+calWeekday(dd.date)+'</span>' +
+      '<span class="cal-nums"><b>'+calFmt(dd.valid)+'</b> 张有效物种 · <b>'+dd.n_species+'</b> 种' +
+      '<span class="muted">有鸟 '+calFmt(dd.birds)+' 张 · 无法判断 '+calFmt(dd.unresolved)+' 张 · 当天在线 '+calFmt(dd.photos)+' 张</span></span></div>' +
+      '<div class="cal-chips">'+chips+unknown+none+'</div></section>';
+  }).join('') + '</div>';
+  $('calendarBody').innerHTML = h;
+  $('calHint').textContent = '显示 ' + rows.length + ' / ' + d.by_date.length + ' 个拍摄日 · 张数为照片数';
+}
+
+function resetMainFiltersForCalendar(){
+  HAS_EXTRA = ''; HAS_EXTRA2 = ''; AESNORM = ''; BEST_FRAME = '';
+  FILTERS.forEach(id=>{
+    const e = $(id); if(!e) return;
+    if(e.tagName === 'INPUT') e.value = '';
+    else if(id === 'f_status') e.value = 'bird';
+    else if(id === 'f_online') e.value = '1';
+    else if(id === 'f_size') e.value = '60';
+    else if(id === 'f_order') e.value = 'score';
+    else e.selectedIndex = 0;
+  });
+  S.size = 60; S.page = 1;
+}
+
+function applyCalendarFilter(species, date){
+  resetMainFiltersForCalendar();
+  $('f_model').value = 'arb';
+  fillSpecies();
+  if(species) $('f_species').value = species;
+  if(date){ $('f_date_from').value = date; $('f_date_to').value = date; }
+  $('f_status').value = 'bird';
+  $('f_online').value = '1';
+  $('calendar').classList.remove('show');
+  $('content').scrollTop = 0;
+  load();
+  const parts = [];
+  if(species) parts.push(species);
+  if(date) parts.push(date);
+  toast('已筛选：' + (parts.length ? parts.join(' · ') : '有鸟照片'));
+}
+
+document.querySelectorAll('.cal-tabs button').forEach(b=>{
+  b.onclick = ()=>{
+    CAL_STATE.tab = b.dataset.calTab;
+    CAL_STATE.q = '';
+    $('cal_q').value = '';
+    renderCalendar();
+  };
+});
+$('cal_q').addEventListener('input', function(){ CAL_STATE.q = this.value || ''; renderCalendar(); });
+$('cal_only_bird').addEventListener('change', function(){ CAL_STATE.onlyBird = this.checked; renderCalendar(); });
+$('calendarBody').addEventListener('click', function(e){
+  const a = e.target.closest('[data-cal-sp],[data-cal-date]');
+  if(!a) return;
+  // 未知物种徽章不可点击，避免把「无法判断」当成物种筛选
+  if(a.classList.contains('unknown')) return;
+  e.preventDefault();
+  applyCalendarFilter(a.dataset.calSp || null, a.dataset.calDate || null);
+});
+$('btn_calendar').onclick = openCalendar;
+$('calendar_close').onclick = ()=>{ $('calendar').classList.remove('show'); };
+$('calendar').addEventListener('click', e=>{ if(e.target.id === 'calendar') $('calendar').classList.remove('show'); });
+$('cal_csv_species').onclick = ()=>{ window.open('/api/calendar.csv?kind=matrix', '_blank'); };
+$('cal_csv_date').onclick = ()=>{ window.open('/api/calendar.csv?kind=date_detail', '_blank'); };
+$('cal_xlsx').onclick = ()=>{ window.location.href = '/api/calendar.xlsx'; };
+$('cal_open').onclick = ()=>{ window.open('/api/calendar.html', '_blank'); };
 
 /* ---------------- 启动 ---------------- */
 (async ()=>{

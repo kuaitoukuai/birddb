@@ -384,6 +384,7 @@
       <button id="btn_export" title="把当前筛选结果导出 CSV">导出筛选结果</button>
       <button id="btn_know" title="查看鸟类识别知识库（AI 裁决沉淀的鉴别要点）">📚 知识库</button>
       <button id="btn_album" title="按物种浏览：每个物种一张封面 + 统计">🖼 物种相册</button>
+      <button id="btn_calendar" title="物种拍摄时间表：按物种×日期 / 按日期×物种（含照片张数）">📅 时间表</button>
       <button id="btn_report" title="全库统计报表：生态/美学/分布">📊 报表</button>
       <span class="stat" id="stat"></span>
     </div>
@@ -461,6 +462,30 @@
       <button id="report_close">关闭 ✕</button>
     </div>
     <div id="reportBody"></div>
+  </div>
+</div>
+<div id="calendar">
+  <div id="calendarBox">
+    <div id="calendarBar">
+      <span class="nm">📅 物种拍摄时间表</span>
+      <span class="dim" id="calendar_sub"></span>
+      <span class="sp"></span>
+      <button id="cal_csv_species" title="导出：物种 × 日期 矩阵 CSV">按物种 CSV</button>
+      <button id="cal_csv_date" title="导出：日期 × 物种 明细 CSV">按日期 CSV</button>
+      <button id="cal_xlsx" title="下载完整 Excel：说明 + 两张时间表 + 汇总">XLSX</button>
+      <button id="cal_open" title="在新标签页打开独立时间表">独立页面 ↗</button>
+      <button id="calendar_close">关闭 ✕</button>
+    </div>
+    <div id="calCtl">
+      <div class="cal-tabs">
+        <button data-cal-tab="species" class="on">按物种 × 日期</button>
+        <button data-cal-tab="date">按日期 × 物种</button>
+      </div>
+      <input id="cal_q" placeholder="搜索物种名" autocomplete="off" style="width:180px">
+      <label class="cal-check"><input type="checkbox" id="cal_only_bird" checked> 隐藏无有鸟照片的日期</label>
+      <span id="calHint"></span>
+    </div>
+    <div id="calendarBody"><div class="cal-none">加载中…</div></div>
   </div>
 </div>
 <div id="toast"></div>
