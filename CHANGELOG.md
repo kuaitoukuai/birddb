@@ -1,11 +1,55 @@
 # 鸟片库 · 拍鸟照片整理流水线 —— 变更日志
 
-> 版本 v3.8.0 · 发布日期 2026-12-27 · 文档版本 v2.8
+> 版本 v3.9.0 · 发布日期 2026-12-28 · 文档版本 v2.9
 > 单一真相源：`_version.py`。改版本号只改那一个文件，本文同步更新。
 
 ---
 
 # 第一层 · 摘要（给人读）
+
+## v3.9.0 变更（2026-12-28）—— P1–P4 落地：ONNX/OpenVINO、Rust 原生 group/score、真 RAW、GPU/showcase 与超分对照
+
+### 一句话
+
+四项已确认路线全部实操并交付：P1 三模型 ONNX Runtime 可选后端（40 图精度 100% 一致，BirdTrace/TOPIQ 显著加速，OpenVINO 实验更快）；P2 `birddb-rs 0.3.0` 纯 Rust 原生写 `group`/`score`（全库 golden 0 差异，2.2–2.7×）；P3 RawTherapee 5.13 真 RAW 12 张 A/B；P4 x4plus 设备选择 + 精选 `showcase` + SwinIR/SPAN 实测对照。schema 仍 v12，未改数据模型。
+
+### P1 · ONNX Runtime / OpenVINO
+
+- 导出 `_external/onnx/`：yolo11n_1280/640（动态 shape/opset17）、birdtrace（212MB）、topiq（265MB）；已修 YOLO rect 静态导出漏框、BirdTrace TRAINING 误导出、TOPIQ trace adaptive-pool 三个真坑。
+- `birddb.py process/import --onnx [PATH]`、`species_bt.py --onnx`、`topiq_score.py run --onnx`；不传 `--onnx` 仍 PyTorch。OpenVINO 只 `openvino_benchmark.py` 实验 + IR，未接生产。
+- 精度（40 张真实 RAW 预览）：YOLO 102/102 框 IoU≥0.95（框差≤0.0007px、conf≤2.15e-6），BirdTrace top1/top5 40/40（logits max 2.59e-4），TOPIQ max 3.81e-6 / Pearson=Spearman=1.0；OpenVINO 同样 40/40。
+- CPU 空闲实测：T6 BirdTrace 243.3→ORT 158.1→OV 113.0 ms/张；TOPIQ 286.2→164.1→127.5 ms/张；YOLO1280 110.4→ORT 129.6→OV 100.2ms（ORT 6线程略慢，1/3线程快 1.11–1.44×；多进程吞吐未测）。模型段单进程估算 PT 632.9→ORT 531.8 ms/张（1.19×），含解码 1.145×。
+- 新文件 `onnx_models.py`、`onnx_export.py`、`onnx_benchmark.py`、`openvino_benchmark.py`、`tests/test_onnx_accel.py`；默认 PT 不变，零回归。
+
+### P2 · Rust 原生 group/score
+
+- `rust-birddb 0.3.0`：sqlite 读写/参数绑定/事务；`npsort.rs`、`pydt.rs`、`lib.rs`、`main.rs`；新命令 `birddb-rs <db> group [--rebuild] [--gap N]`、`score`；旧只读命令保留。17 个 Rust 单测全过。
+- **确定性并列修正**：发现初始基准用了另一 Python3.12/numpy2.3.5，而项目实际 3.13/numpy2.5.3 的 argsort 并列顺序不同；将 `birddb.pct_rank` 改为 `np.argsort(kind="stable")`，Rust 稳定排序复刻。全库仅 2 张差 0.1 分，重算后 Python/Rust 21,748 行 score double bitwise 0 差异。
+- 同一副本 5 轮交替实测（秒）：`group --rebuild` Python 4.125 / Rust **1.549（2.66×）**；`score` 1.119 / **0.511（2.19×）**；no-op group 0.217 / **0.053（4.09×）**。增量 312 pending 场景两边均新建 118 组/并入 187、全表 0 差异。
+- `birddb.py` 2.6.0 新增 `--engine auto|python|rust`（默认 auto：有 exe 且 schema 匹配走 Rust，否则回退 Python；`pipeline`/`intake`/`import` 自动受益）；新桥 `rust_accel.py`。生产旧技术分已用 Rust 重算（`ops_p1234_1227/鸟片库_before_v390.db` 备份）。
+
+### P3 · RawTherapee 真 RAW A/B
+
+- 官方 RawTherapee **5.13** 便携包到 `_external/rawtherapee`（ZIP与 asset digest 一致）；新增 `raw_develop.py` + `tests/test_raw_develop.py`（9项）。默认官方 Auto-Matched ISO Medium pp3；A/B 派生 profile 关自动镜头校正以同坐标。
+- 12 张真 CR2，四版 A 内嵌 / B RT RAW / C A+finish / D B+同 finish；同 ROI、RT 输出按 rawpy 几何原生裁到 5760×3840（不缩放），对齐 r 0.97873–0.99976。
+- 耗时：RT 均值 **18.10s/张**（中位 19.10，14.98–20.85）；RAW 全链 18.69s；现状内嵌链 0.774s → 约 **24.2× 慢**。
+- 结论：**#21276 池鹭、#20659 翠鸟推荐切 RAW**（羽缘羽纹更清楚）；#9174 细节更好但高光仍 39.98%→38.50%，不能算恢复；高 ISO/很暗片当前不要默认切（Medium 几乎无 RT 降噪，颗粒重）；#2867 高光无净收益。默认链不改，`raw_develop.py` 只作按需工具；darktable 未测。
+
+### P4 · x4plus 设备 / showcase / SwinIR、SPAN 对照
+
+- `photo_enhance.py 1.1.0`：`resolve_device`、`--device auto|cpu|cuda`、CUDA OOM 中文提示；CPU 输出与旧版逐像素相同、旧 CPU 缓存命中，GPU 成片单独 cache key；**本机无 CUDA，GPU 仅代码/单测验证**。新增 `showcase`（x4plus 成片+对照拼图+md/json 报告）与 `superres_bench.py`、`tests/test_superres_device.py`（8项）。
+- showcase 实跑 #21276：512×378→2048×1512，x4plus 约 58.4s（x4v3 约4.0s，慢15.6×），登记 enhancements，不改照片评分/物种。
+- 4 线程 CPU 同 input patch 中位数：x4v3 0.62–1.01s；x4plus 13.0–21.7s（**19–22×**）；SwinIR-M x4 21.8–36.5s（**35–36×**）；SPAN 社区权重 `4xNomosUni_span_multijpg` 0.48–0.63s（比 x4v3 还快；非官方 SPAN checkpoint、CC-BY-4.0，仅 benchmark）。SwinIR 官方权重经 hf-mirror 校验下载；SPAN 官方 Google Drive 超时，详情及尝试记录在 `p4_download_attempts.json`。
+- 质量：回缩一致性 x4v3 PSNR38.33/SSIM.982、x4plus 33.42/.956（最激进/锐度最高，眼周颜色与羽纹「补」得明显）、SwinIR 63.84/.9999（最保守接近 Lanczos）、SPAN37.26/.994；这些是回缩一致性/无参考统计，不是真值画质。**默认仍 x4v3，x4plus 只给极少数展陈打印、人工复核；不用于鉴定。**
+
+### 验证与交付
+
+- 全量 pytest：**62 passed, 3 skipped**（3 个 ONNX 慢对拍，设 `BIRDLIB_ONNX_PARITY=1` 后 3 passed，即 65 项全过）；`cargo test --offline` **17 passed**；`release.py check` 全绿。
+- 生产库 schema12 / integrity ok；`score` 稳定排名重算（2行0.1差异），P4 showcase 仅增 enhancements，P3/P1/P2 未破坏生产数据。
+- 报告：[`P1-P4落地报告_20261228.md`](P1-P4落地报告_20261228.md)；专项明细/JSON/对照图在 `E:\@@个人项目\望远镜2026.12.10\ops_p1234_1227\`（`p1_onnx_report.md`、`p2_rust_report.md`、`p3_raw_report.md`、`p4_superres_report.md` 等）。
+- 新增/修改：`onnx_models.py/onnx_export.py/onnx_benchmark.py/openvino_benchmark.py/tests/test_onnx_accel.py`；`rust-birddb/{Cargo.toml,Cargo.lock,README.md,src/*}`；`rust_accel.py`；`raw_develop.py/tests/test_raw_develop.py`；`superres_bench.py/tests/test_superres_device.py`；`photo_enhance.py`、`birddb.py`、`species_bt.py`、`topiq_score.py`、`_version.py`、`README.md`、本文件。
+
+---
 
 ## v3.8.0 变更（2026-12-27）—— 综合评分后置（late-fusion-v1）+ 看板默认用真综合分
 
@@ -1332,6 +1376,7 @@ BirdTrace×2 + 373 融合    78.2%   +30.1  ★ 现在默认
 
 | 版本 | 日期 | 阶段 | 核心变化 | 当时的关键数字 |
 |---|---|---|---|---|
+| **v3.9.0** | 12-28 | **P1–P4 落地** | ONNX Runtime 三模型（OpenVINO 实验）+ Rust 0.3.0 原生 group/score + RawTherapee 真 RAW + x4plus 设备/showcase/SwinIR/SPAN 对照 | ORT 模型段 1.19×；Rust group 2.66×/score 2.19× 全表 0 差异；RT 24× 慢但2种片收益；x4plus 19–22× 慢于 x4v3；62 pass+3 slow pass |
 | **v3.8.0** | 12-27 | **评分后置** | 旧 score 只是 L2 技术分；新增 final_score.py 六维后置综合分 score_final（旧分保留）；看板默认 v2 排序/筛选/拆解；pipeline 加 aesthetic_norm+final_score；schema v12 | 9106 张全算；中位 66.7；v2↔旧分 r=0.545；31 tests；UI E2E 通过 |
 | **v3.7.0** | 12-27 | **增强与加速** | 保真后期 + Real-ESRGAN 4x（成片表 v11、网页切换看原图/增强）；纯 Rust 原生 winsqlite3 CLI 2.0；看板聚合/缓存提速 4–7×；补记 v3.4 遗漏的 schema v10 | 8 成片/6 原片（2 张 SR）；API 冷 2.83→0.46 s、热 ~1 ms；Rust status 2.07×；26 tests |
 | v0.1.0 | 12-08 上午 | 甄选 v1 | 首次跑通 CR2 抽帧 + YOLO + 相位堆栈 | 1544 文件 / 71 组 / 交付 96+42 |

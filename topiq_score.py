@@ -186,7 +186,16 @@ def cmd_run(a):
         con.close()
         return
 
-    model, torch = load_model()
+    onnx_path = getattr(a, "onnx", None)
+    use_onnx = onnx_path is not None
+    if use_onnx:
+        import onnx_models
+        onnx_model = onnx_models.TopiqOnnx(onnx_path or None, threads=a.threads)
+        model = None
+        print("使用 ONNX Runtime 后端：%s（intra_op=%d）"
+              % (os.path.basename(onnx_model.path), a.threads), flush=True)
+    else:
+        model, torch = load_model()
     t0 = time.time()
     done = fail = 0
     BATCH = 50
@@ -199,7 +208,10 @@ def cmd_run(a):
                 if pil is None:
                     fail += 1
                     continue
-                sc = score_one(model, torch, pil)
+                if use_onnx:
+                    sc = onnx_model.score_pil(pil)
+                else:
+                    sc = score_one(model, torch, pil)
                 vals.append((round(sc, 3), time.strftime("%Y-%m-%d %H:%M:%S"), r["id"]))
                 done += 1
                 if a.dry_run and done >= a.dry_run:
@@ -268,6 +280,9 @@ def main():
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--dry-run", type=int, default=0)
     p.add_argument("--threads", type=int, default=6)
+    p.add_argument("--onnx", nargs="?", const="", default=None, metavar="MODEL",
+                   help="用 ONNX Runtime 后端推理（可选给 .onnx 路径；默认 "
+                        "_external/onnx/topiq_cfanet_iaa_ava_res50.onnx）；不给则走原 PyTorch")
     p.add_argument("--cached-only", action="store_true",
                    help="只算有本地缓存的（不读 Z 盘，快）")
     p.set_defaults(func=cmd_run)

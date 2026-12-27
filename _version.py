@@ -4,18 +4,23 @@
 版本号规则见 CHANGELOG.md 第一节。
 """
 PROJECT = "鸟片库 · 拍鸟照片整理流水线"
-VERSION = "3.8.0"
-RELEASE_DATE = "2026-12-27"
-SCHEMA_VERSION = 12         # v3.8.0：后置综合评分 score_final / score_parts 等 4 列
+VERSION = "3.9.0"
+RELEASE_DATE = "2026-12-28"
+SCHEMA_VERSION = 12         # v3.9.0 未改 schema；仍是 v3.8.0 后置综合评分字段
 STATUS = "stable"
 
 # 组件版本（各脚本独立演进时在这里登记）
 COMPONENTS = {
     # ---- 核心 ----
-    "birddb.py": "2.5.0",          # schema v12：score_final/score_parts 迁移列 + 索引（v3.8.0）
+    "birddb.py": "2.6.0",          # ONNX YOLO 可选后端 + Rust group/score 自动派发 + 稳定百分位（v3.9.0）
     "viewer.py": "3.3.0",          # 默认综合分 v2 + 分数拆解 + 旧技术分对照（v3.8.0）
-    "photo_enhance.py": "1.0.0",   # 新增：保真后期 + Real-ESRGAN 可选 4x 超分 + 成片登记
+    "photo_enhance.py": "1.1.0",   # GPU/auto 设备选择 + 重点片 x4plus showcase（v3.9.0）
     "final_score.py": "1.0.0",     # 新增：全部细项完成后的后置综合评分 v2（late-fusion-v1）
+    "onnx_models.py": "1.0.0",     # ONNX Runtime 三模型封装（YOLO/BirdTrace/TOPIQ，v3.9.0）
+    "onnx_export.py": "1.0.0",     # 三模型 ONNX 导出 + 校验（v3.9.0）
+    "rust_accel.py": "1.0.0",      # birddb.py → birddb-rs group/score 可选桥（v3.9.0）
+    "raw_develop.py": "1.0.0",     # RawTherapee 真 RAW 开发包装（v3.9.0）
+    "superres_bench.py": "1.0.0",  # x4v3/x4plus/SwinIR/SPAN 同输入 CPU/GPU 基准（v3.9.0）
     "species_calendar.py": "1.0.0", # 新增：物种×日期时间表 + SQL 视图 + CSV/XLSX/HTML 导出
     "release.py": "1.1.0",         # 组件版本漂移检查
     "pipeline.py": "1.3.0",         # 完成判据修正 + retry-failed + failures + 后置评分（v3.8.0）
@@ -30,7 +35,7 @@ COMPONENTS = {
     "clear_labels.py": "1.0.0",
     # ---- 物种识别 ----
     "species.py": "1.3.0",
-    "species_bt.py": "1.1.0",
+    "species_bt.py": "1.2.0",      # 可选 ONNX Runtime 后端（v3.9.0）
     "species_373.py": "1.0.0",
     "species_birder.py": "1.0.0",
     "species_meta.py": "1.0.0",    # 新增：查表替代 AI 猜（B4/B7）
@@ -39,7 +44,7 @@ COMPONENTS = {
     "ai_agent_bridge.py": "1.2.0", # Agent 视觉判断桥接（已判完 1174 张）
     "hash_fill.py": "1.1.0",       # 新增：SHA256/MD5 内容哈希
     "exif_fill.py": "1.1.0",       # 新增：补 focal/aperture/lens/W/H
-    "topiq_score.py": "1.1.0",     # 新增：TOPIQ 客观画质评分
+    "topiq_score.py": "1.2.0",     # 可选 ONNX Runtime 后端（v3.9.0）
     "quality_scan.py": "1.1.0",    # 新增：曝光/噪点/对比度体检
     "register_all.py": "1.1.0",    # 新增：非照片文件登记
     "intake.py": "1.1.0",          # 新增：新批次入库（I盘优先，掉盘切Z盘）

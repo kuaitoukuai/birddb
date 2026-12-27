@@ -170,6 +170,9 @@ def main():
     ap.add_argument("--topk", type=int, default=3)
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--onnx", nargs="?", const="", default=None, metavar="MODEL",
+                    help="用 ONNX Runtime 后端推理（可选给 .onnx 路径；默认 "
+                         "_external/onnx/birdtrace_fastvit_ma36_10k.onnx）；不给则走原 PyTorch")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -213,8 +216,17 @@ def main():
 
     torch.set_num_threads(args.threads)
     t0 = time.time()
-    model, cm = load_model()
-    print("模型就绪 %.1fs" % (time.time() - t0))
+    use_onnx = args.onnx is not None
+    if use_onnx:
+        sys.path.insert(0, HERE)
+        import onnx_models
+        model = onnx_models.BirdTraceOnnx(args.onnx or None, threads=args.threads)
+        cm = json.load(open(CM, encoding="utf-8"))["class_map"]
+        print("模型就绪 %.1fs（ONNX Runtime: %s, intra_op=%d）"
+              % (time.time() - t0, os.path.basename(model.path), args.threads))
+    else:
+        model, cm = load_model()
+        print("模型就绪 %.1fs" % (time.time() - t0))
 
     mean = torch.tensor(MEAN).view(1, 3, 1, 1)
     std = torch.tensor(STD).view(1, 3, 1, 1)
@@ -261,8 +273,11 @@ def main():
             if frames:
                 x = np.stack(frames).astype(np.float32) / 255.0
                 t = (torch.from_numpy(np.ascontiguousarray(x.transpose(0, 3, 1, 2))) - mean) / std
-                with torch.no_grad():
-                    logits = model(t).float().cpu().numpy()
+                if use_onnx:
+                    logits = model.logits(t.numpy())
+                else:
+                    with torch.no_grad():
+                        logits = model(t).float().cpu().numpy()
                 upd = []
                 now = time.strftime("%Y-%m-%d %H:%M:%S")
                 for pid, o in zip(keep, logits):

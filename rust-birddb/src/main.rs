@@ -14,7 +14,7 @@ fn default_db() -> String {
 }
 
 fn print_help() {
-    println!("birddb-rs 0.2.0 — 纯 Rust / 零 Python 的鸟片库只读分析 CLI");
+    println!("birddb-rs 0.3.0 — 纯 Rust / 零 Python 的鸟片库 CLI（只读分析 + 原生写回 group/score）");
     println!();
     println!("用法：");
     println!("  birddb-rs [db-path] status [--json]       总览计数");
@@ -22,12 +22,43 @@ fn print_help() {
     println!("  birddb-rs [db-path] csv <out.csv>         物种统计写 CSV（UTF-8 BOM）");
     println!("  birddb-rs [db-path] top [N] [--json] [--out out.csv]");
     println!("                                            每组最高分、跨组 Top N 候选（默认 60）");
+    println!("  birddb-rs [db-path] group [--rebuild] [--gap 3.0]");
+    println!("                                            连拍分组：默认增量，--rebuild 全量重排");
+    println!("  birddb-rs [db-path] score                 旧技术分 v1（只更新 online=1 status='bird'）");
     println!("  birddb-rs [db-path] version               显示 CLI 版本");
     println!();
     println!("说明：");
-    println!("  · 直接通过 Windows 自带 winsqlite3.dll 以只读模式读取数据库，不修改任何表。");
+    println!("  · status/species/csv/top 以 SQLITE_OPEN_READONLY 读库，不修改任何表。");
+    println!("  · group 只写 groups / photos.group_id；score 只写 photos.score（有鸟在线行）。");
+    println!("  · group/score 用读写连接，只作用于显式传入的 db；写之前请自行备份。");
     println!("  · db-path 省略时：$BIRDDB_DB，否则用本仓库上一级目录的 鸟片库.db。");
     println!("  · 不再启动 Python；也不需要 pip 安装任何依赖。");
+}
+
+fn parse_group_args(rest: &[&str]) -> Result<(f64, bool), String> {
+    let mut gap = 3.0f64;
+    let mut rebuild = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let a = rest[i];
+        if a == "--rebuild" {
+            rebuild = true;
+        } else if a == "--gap" {
+            i += 1;
+            let v = rest.get(i).ok_or_else(|| "group: --gap 缺少数值参数".to_string())?;
+            gap = v
+                .parse::<f64>()
+                .map_err(|_| format!("group: --gap 不是数字: {}", v))?;
+        } else if let Some(v) = a.strip_prefix("--gap=") {
+            gap = v
+                .parse::<f64>()
+                .map_err(|_| format!("group: --gap 不是数字: {}", v))?;
+        } else {
+            return Err(format!("group: 无法识别参数 {}", a));
+        }
+        i += 1;
+    }
+    Ok((gap, rebuild))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -44,7 +75,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cmd = args.get(2).map(|s| s.as_str()).unwrap_or("status");
     let rest: Vec<&str> = args.iter().skip(3).map(|s| s.as_str()).collect();
     let json = rest.iter().any(|a| *a == "--json");
-    let db = BirdDb::open(&db_path)?;
+    // group/score need a writable connection; everything else stays read-only.
+    let db = if cmd == "group" || cmd == "score" {
+        BirdDb::open_readwrite(&db_path)?
+    } else {
+        BirdDb::open(&db_path)?
+    };
     match cmd {
         "status" => {
             let o = db.overview()?;
@@ -113,6 +149,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         opt(r.q_bright, 1), opt(r.iso, 0), opt(r.box_long, 1), opt(r.topiq, 2)
                     );
                 }
+            }
+        }
+        "group" => {
+            let (gap, rebuild) = parse_group_args(&rest)?;
+            let s = db.group(gap, rebuild)?;
+            if s.frames == 0 {
+                println!("没有待分组的有鸟照片（全部已分组）");
+            } else {
+                println!(
+                    "增量分组：处理 {} 帧 → 新建 {} 组，并入已有 {} 组；库内共 {} 组",
+                    s.frames, s.new_groups, s.merged_groups, s.groups_total
+                );
+            }
+        }
+        "score" => {
+            if let Some(extra) = rest.first() {
+                return Err(format!("score: 无法识别参数 {}", extra).into());
+            }
+            let s = db.score()?;
+            if s.updated == 0 {
+                println!("没有有鸟照片可评分");
+            } else {
+                println!(
+                    "旧技术分 v1 完成 {} 张：最高 {:.1}，中位 {:.1}，最低 {:.1}",
+                    s.updated,
+                    s.max.unwrap_or(0.0),
+                    s.median.unwrap_or(0.0),
+                    s.min.unwrap_or(0.0)
+                );
+                println!("  ↑ 只含对焦/占比/检测置信/曝光；完整综合分请跑 python final_score.py（写 score_final）");
             }
         }
         other => {

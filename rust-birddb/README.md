@@ -1,72 +1,68 @@
-# birddb-rs 0.2.0
+# birddb-rs 0.3.0
 
-鸟片库的**纯 Rust 只读分析 CLI**。当前实现完全不再启动 Python：通过 Windows 自带的
-`C:\Windows\System32\winsqlite3.dll`（实测 SQLite 3.43.2）以只读方式直接读 `鸟片库.db`。
+鸟片库的纯 Rust CLI：**只读分析 + 原生写回 `group` / `score`**。零 Python、零新增 crate、零 C 编译器，
+通过 `LoadLibraryW/GetProcAddress` 动态加载 Windows 自带 `winsqlite3.dll`（实测 3.43.2）。
 
-> 为什么不是 rusqlite？本机是 `x86_64-pc-windows-gnu` 工具链且没有 gcc/cl/cc，`libsqlite3-sys`
-> 的 bundled 构建需要 C 编译器；本机也未安装 Go。因此采用 `LoadLibraryW` + `GetProcAddress`
-> 动态加载系统 SQLite 的方案，**不需要新增 crate、不需要联网下载 native 库**。
+> 为什么不是 rusqlite？本机 `x86_64-pc-windows-gnu` 没有 gcc/cl/cc，`libsqlite3-sys bundled` 需要 C 编译器；
+> Go 未安装。动态加载系统 SQLite 是免编译器、免联网的可靠路径。
 
-## 能力
+## 命令
 
-| 命令 | 说明 |
-|---|---|
-| `status [--json]` | 总览：项目/schema 版本、照片/在线/有鸟/无鸟/组/有效物种/未知数 |
-| `species [--json]` | 有效物种统计（照片数、平均/最高分、平均头部锐度），默认 UTF-8 CSV 到 stdout |
-| `csv <out.csv>` | 物种统计写 UTF-8 BOM CSV |
-| `top [N] [--json] [--out out.csv]` | 高分候选：按综合分降序，同连拍组只留最高分一张，仅有效物种；默认 N=60 |
-| `version` | 打印 `birddb-rs 0.2.0` |
-
-“有效物种”口径：`online=1 AND status='bird'`，且 `species_ai2` 非 NULL、非空、非「无法判断」。
-数据库严格以 `SQLITE_OPEN_READONLY` 打开，不迁移/不写任何表；重复读取不会改变数据。
-
-## 构建与测试
+| 命令 | 写库 | 说明 |
+|---|---|---|
+| `status [--json]` | 否 | 总览：项目/schema 版本与照片/在线/有鸟/组/物种计数 |
+| `species [--json]` / `csv <out>` | 否 | 有效物种统计（UTF-8 BOM CSV） |
+| `top [N] [--json] [--out out.csv]` | 否 | 高分候选：跨组按旧技术分排序，每组只留最高分，N 默认 60 |
+| `group [--rebuild] [--gap 3.0]` | **是** | 连拍分组：默认增量；`--rebuild` 全量重排。规则与 `birddb.cmd_group` 逐行一致（同天/120s跨度/并入已有组） |
+| `score` | **是** | 旧技术分 v1（在线有鸟；q_focus 组内60%+全库40%百分位、box_long 25%、conf15%、曝光10%）；稳定排名语义（`np.argsort(kind="stable")`） |
+| `version` | 否 | CLI 版本 |
 
 ```powershell
-# 仓库路径含中文时，建议把 target 放到 ASCII 路径（项目既有约定）
-$env:CARGO_TARGET_DIR = 'C:\Users\admin\birdrs-target'
+$env:CARGO_TARGET_DIR = 'C:\Users\admin\birdrs-target'   # 仓库含中文，target 放 ASCII 路径（项目约定）
 cargo test --offline --manifest-path .\rust-birddb\Cargo.toml
 cargo build --release --offline --manifest-path .\rust-birddb\Cargo.toml
 $exe = "$env:CARGO_TARGET_DIR\release\birddb-rs.exe"
-```
+$db = '.\鸟片库.db'    # 或设 BIRDDB_DB；省略时取仓库上一级 鸟片库.db
 
-依赖只有原本就在 `Cargo.lock` 的 `serde / serde_json / thiserror`；没有新增 crate。
-
-## 运行
-
-```powershell
-$db = '.\鸟片库.db'                 # 或设 BIRDDB_DB；省略时默认取本仓库上一级的 鸟片库.db
 & $exe $db status
-& $exe $db status --json
-& $exe $db species
-& $exe $db csv .\species.csv
 & $exe $db top 60 --out .\top60.csv
-& $exe version
+& $exe $db score                       # 写库前请备份！
+& $exe $db group --rebuild --gap 3.0   # 写库前请备份！
 ```
 
-## 0.1.0 → 0.2.0 实机基准
+Python 桥 `rust_accel.py`：`python birddb.py score` / `group` 默认 `--engine auto`，若找到 exe 且 schema 匹配自动走 Rust；
+找不到/旧 schema 回退原 Python（显式 `--engine rust` 则报错、不静默回退）；也可 `--engine python` 强制旧路径。
+`pipeline.py`、`intake.py` 调 `birddb.py` 时自动继承。
 
-Windows 本机，库 21,748 行/约 74 MB，8 次取中位数（CI 数字会随盘/缓存变化）：
+## Golden 实测（v3.9.0，项目 Python 3.13.14 / numpy 2.5.3）
 
-| 命令 | 0.1.0（Rust 外壳调 Python） | 0.2.0（原生 winsqlite3） | 提升 |
+- Rust 单测 **17 passed**；`cargo build --release --offline` 成功。
+- 独立副本、5 个实测轮交替先后：rebuild 后 groups 967 行 0 差异；`photos.group_id` 21,748 行 0；`photos.score`
+  21,748 行 double **bitwise 0 差异（含 21600/21699 并列）**；stdout 相同；除 group_id/score 外 152 列×21,748 行相对基线 0 变化。
+- 真实规模增量：312 pending，两边均新建 118 组/并入 187 组/总 1377，0 差异。
+
+| 操作 | Python | Rust 0.3.0 | 提升 |
 |---|---:|---:|---:|
-| `status` | 271.9 ms | 131.5 ms | 2.07× |
-| `species` | 223.1 ms | 102.1 ms | 2.19× |
-| `csv`（同物种导出） | 223.9 ms | 102.9 ms | 2.18× |
-| `top 60`（新增） | — | 107.1 ms | — |
-| `version` | — | 10.8 ms | — |
+| `group --rebuild --gap 3.0`（9106帧） | 4.125 s | **1.549 s** | **2.66×** |
+| `score`（9106行） | 1.119 s | **0.511 s** | **2.19×** |
+| `group` no-op | 0.217 s | **0.053 s** | **4.09×** |
 
-`species` 与旧版输出逐行一致（含 UTF-8 BOM，55 行、1774 字节）。
+- **稳定性说明**：numpy 的 quicksort 并列顺序随版本/SIMD 变；从 v3.9.0 起 `birddb.pct_rank` 固定 `kind="stable"`，
+  Rust 用严格稳定排序复刻，跨机器/numpy 版本一致。相对 v3.8.0，全库只有 2 张差 0.1 分，已重算。
+- 读写命令只作用于**显式传入**的 DB 路径；请先备份。生产测试用 sqlite backup 副本，未直接写生产库。
+- 不执行 `birddb.connect()` 的自动迁移（要求 schema v12）；老库先跑 `python birddb.py version`。
+- 只读命令完整保留；写命令是新能力，旧 `status/species/csv/top` 语义不变。
 
 ## 文件
 
-- `src/sqlite.rs`：最小 winsqlite3 FFI（连接、prepare、step、列读取、校验错误）；只有读取接口。
-- `src/lib.rs`：`BirdDb` 的 overview / species_rows / top_candidates / CSV 输出 + 3 个单测。
-- `src/main.rs`：命令解析、帮助与 JSON 输出。
+- `src/sqlite.rs`：winsqlite3 FFI：只读 open_v2 + 读写 open + 参数绑定/execute/changes/reset/clear_bindings/事务。
+- `src/npsort.rs`：稳定排名 `pct_rank`（v3.9.0；不再仿真某版 AVX2 quicksort）。
+- `src/pydt.rs`：`_parse_dt` 三 strptime 格式 + 常见 ISO 语义。
+- `src/lib.rs`：BirdDb 只读分析 + `group(gap,rebuild)` + `score()` + 17 单测。
+- `src/main.rs`：CLI 解析与帮助。
+- 证据：`E:\@@个人项目\望远镜2026.12.10\ops_p1234_1227\p2_rust_report.md`、`p2_rust_group_score_benchmark.json`、`p2_rust_golden_bench.py`。
 
 ## 未迁移（有意保留 Python）
 
-YOLO 检测、BirdTrace/firefly373/CLIP、TOPIQ、AI 仲裁/美学、RAW 解码、查看器/标注、导出报告。
-这些依赖 PyTorch/OpenCV/网络 API，推理本身已是原生 C++/SIMD；换 Rust 外壳不会带来端到端数量级提速。
-下一步若继续 Rust，优先 `group`（重建连拍 9106 帧约 3.8 s）与 `score`（约 0.9 s），须先补回归测试；
-不要先重写模型推理或整个 Web 看板。
+YOLO/ONNX 检测、BirdTrace/TOPIQ 推理、AI 裁决与美学、RAW 解码、看板、导出报告。
+它们是 PyTorch/网络/文件 I/O 主导，Rust 重写收益不在语言层；本轮 P1 已用 ONNX Runtime/OpenVINO 单独优化推理。

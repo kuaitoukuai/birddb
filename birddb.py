@@ -453,13 +453,21 @@ _cfg = {}
 
 
 def _worker_init(cfg):
-    """每个子进程初始化：加载模型、限制线程"""
+    """每个子进程初始化：加载模型、限制线程
+
+    cfg["onnx"] 为 None 时走原 ultralytics PyTorch 路径；给出时（"" 表示默认产物）
+    走 onnx_models.YoloOnnx（ONNX Runtime, 每 worker 1 个 intra-op 线程）。
+    """
     global _m, _cfg
     _cfg = cfg
     import torch
     torch.set_num_threads(1)
-    from ultralytics import YOLO
-    _m = YOLO(cfg.get("model") or MODEL)
+    if cfg.get("onnx") is not None:
+        import onnx_models
+        _m = onnx_models.YoloOnnx(cfg.get("onnx") or None, threads=1)
+    else:
+        from ultralytics import YOLO
+        _m = YOLO(cfg.get("model") or MODEL)
 
 
 def load_preview(path, ext):
@@ -633,24 +641,38 @@ def process_one(path):
     out.update({"W": W, "H": H})
     conf_th = _cfg.get("conf", 0.30)
     imgsz = _cfg.get("imgsz", 1280)
-    try:
-        res = _m.predict(img, imgsz=imgsz, conf=conf_th, verbose=False, device="cpu")[0]
-    except Exception as e:
-        out["err"] = "predict: %s" % e
-        return out
     dets = []
-    if res.boxes is not None and len(res.boxes):
-        for b in res.boxes:
-            c = float(b.conf[0])
-            cls = int(b.cls[0])
-            nm = str(res.names.get(cls, cls)).lower()
-            if "bird" not in nm:
-                continue
-            x1, y1, x2, y2 = [float(v) for v in b.xyxy[0].tolist()]
+    if _cfg.get("onnx") is not None:
+        # ONNX Runtime 后端：与 ultralytics 完全相同的 letterbox / argmax / 阈值 / NMS 语义
+        try:
+            pred = _m.detect(img, imgsz=imgsz, conf=conf_th)
+        except Exception as e:
+            out["err"] = "predict: %s" % e
+            return out
+        for b in pred:
+            x1, y1, x2, y2 = b["box"]
             ok = plausible((x1, y1, x2, y2), W, H)
-            dets.append({"conf": c, "box": [x1, y1, x2, y2], "ok": int(ok),
+            dets.append({"conf": b["conf"], "box": [x1, y1, x2, y2], "ok": int(ok),
                          "box_long": max(x2 - x1, y2 - y1),
                          "box_frac": (x2 - x1) * (y2 - y1) / max(1.0, W * H)})
+    else:
+        try:
+            res = _m.predict(img, imgsz=imgsz, conf=conf_th, verbose=False, device="cpu")[0]
+        except Exception as e:
+            out["err"] = "predict: %s" % e
+            return out
+        if res.boxes is not None and len(res.boxes):
+            for b in res.boxes:
+                c = float(b.conf[0])
+                cls = int(b.cls[0])
+                nm = str(res.names.get(cls, cls)).lower()
+                if "bird" not in nm:
+                    continue
+                x1, y1, x2, y2 = [float(v) for v in b.xyxy[0].tolist()]
+                ok = plausible((x1, y1, x2, y2), W, H)
+                dets.append({"conf": c, "box": [x1, y1, x2, y2], "ok": int(ok),
+                             "box_long": max(x2 - x1, y2 - y1),
+                             "box_frac": (x2 - x1) * (y2 - y1) / max(1.0, W * H)})
     good = [d for d in dets if d["ok"]]
     out["dets"] = dets
     if not good:
@@ -847,8 +869,13 @@ def cmd_process(args):
         print("没有待处理照片（全部已完成）")
         con.close()
         return
-    cfg = {"model": args.model, "conf": args.conf, "imgsz": args.imgsz}
-    print("待处理 %d 张，%d 进程，模型 %s" % (total, args.jobs, os.path.basename(cfg["model"])))
+    cfg = {"model": args.model, "conf": args.conf, "imgsz": args.imgsz,
+           "onnx": getattr(args, "onnx", None)}
+    if cfg["onnx"] is not None:
+        shown = "ONNX:" + (os.path.basename(cfg["onnx"]) if cfg["onnx"] else "yolo11n_1280.onnx")
+    else:
+        shown = os.path.basename(cfg["model"])
+    print("待处理 %d 张，%d 进程，模型 %s" % (total, args.jobs, shown))
     t0 = time.time()
     done = nb = nf = 0
     buf = []
@@ -928,9 +955,49 @@ def _write_results(con, buf):
 MAX_GROUP_SPAN_S = 120.0
 
 
+def _try_rust_engine(args, command):
+    """group/score 可选走纯 Rust birddb-rs；auto 仅在二进制存在且库为当前 schema 时启用。
+
+    显式 --engine rust 缺少二进制或 schema 落后时报错退出（不静默切换）。
+    Python 路径保持完全不变；golden 对拍见 ops_p1234_1227/p2_rust_report.md。
+    """
+    engine = getattr(args, "engine", "auto")
+    if engine == "python":
+        return False
+    from rust_accel import find_binary, group as rust_group, score as rust_score
+    exe = find_binary()
+    if not exe:
+        if engine == "rust":
+            print("找不到 birddb-rs.exe；先构建 rust-birddb 或改用 --engine python", file=sys.stderr)
+            raise SystemExit(2)
+        return False
+    try:
+        c = sqlite3.connect(args.db, timeout=30)
+        uv = c.execute("PRAGMA user_version").fetchone()[0]
+        c.close()
+    except sqlite3.Error:
+        uv = None
+    if uv != SCHEMA_VERSION:
+        if engine == "rust":
+            print("Rust %s 需要 schema v%s，当前库为 v%s；先运行 python birddb.py version 迁移"
+                  % (command, SCHEMA_VERSION, uv), file=sys.stderr)
+            raise SystemExit(2)
+        return False
+    print("[engine] %s → birddb-rs（纯 Rust，%s）" % (command, os.path.basename(exe)), flush=True)
+    if command == "group":
+        rc, _ = rust_group(args.db, rebuild=getattr(args, "rebuild", False), gap=args.gap)
+    else:
+        rc, _ = rust_score(args.db)
+    if rc != 0:
+        raise SystemExit(rc)
+    return True
+
+
 def cmd_group(args):
     """连拍分组。默认增量：只处理尚未分组的帧，已有组号永不变动。
     --rebuild 才全量重排（组号会变，慎用）。"""
+    if _try_rust_engine(args, "group"):
+        return
     con = connect(args.db)
     gap = args.gap
 
@@ -1029,16 +1096,26 @@ def _parse_dt(s):
 
 
 def pct_rank(a):
+    """百分位 0-100。v3.9.0：用稳定排序，保证并列名次不依赖 numpy/CPU 的 quicksort 实现。
+
+    旧写法 np.argsort(a).argsort() 的并列顺序随 numpy 版本/CPU SIMD 变；纯 Rust score
+    按同一稳定名次复算，可跨机器逐位一致（9,106 张里仅 2 张 0.1 分级差异）。
+    """
     import numpy as np
     a = np.asarray(a, float)
     if len(a) == 0:
         return a
     if len(a) == 1:
         return np.array([100.0])
-    return a.argsort().argsort() / (len(a) - 1) * 100
+    order = np.argsort(a, kind="stable")
+    ranks = np.empty(len(a), dtype=float)
+    ranks[order] = np.arange(len(a), dtype=float)
+    return ranks / (len(a) - 1) * 100
 
 
 def cmd_score(args):
+    if _try_rust_engine(args, "score"):
+        return
     import numpy as np
     con = connect(args.db)
     rows = list(con.execute("""
@@ -1606,6 +1683,9 @@ def main():
     p.add_argument("--model", default=MODEL)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--retry", action="store_true", help="含之前失败的")
+    p.add_argument("--onnx", nargs="?", const="", default=None, metavar="MODEL",
+                   help="用 ONNX Runtime 后端做 YOLO 检测（可选给 .onnx 路径；默认 "
+                        "_external/onnx/yolo11n_1280.onnx）；不给则走原 PyTorch")
     p.set_defaults(func=cmd_process)
 
     p = sub.add_parser("import", help="scan + process 一条龙")
@@ -1615,14 +1695,20 @@ def main():
     p.add_argument("--conf", type=float, default=0.30)
     p.add_argument("--imgsz", type=int, default=1280)
     p.add_argument("--model", default=MODEL)
+    p.add_argument("--onnx", nargs="?", const="", default=None, metavar="MODEL",
+                   help="用 ONNX Runtime 后端（同 process --onnx）")
     p.set_defaults(func=None)   # 在 main 里特殊处理
 
     p = sub.add_parser("group", help="连拍分组（默认增量，组号不变）")
     p.add_argument("--gap", type=float, default=3.0, help="秒")
     p.add_argument("--rebuild", action="store_true", help="全量重排，组号会变")
+    p.add_argument("--engine", choices=("auto", "python", "rust"), default="auto",
+                   help="auto=有 birddb-rs 且 schema 匹配则用纯 Rust，否则原 Python（默认）")
     p.set_defaults(func=cmd_group)
 
-    p = sub.add_parser("score", help="重算评分")
+    p = sub.add_parser("score", help="重算旧技术分 v1（细项后综合分用 final_score.py）")
+    p.add_argument("--engine", choices=("auto", "python", "rust"), default="auto",
+                   help="auto=有 birddb-rs 且 schema 匹配则用纯 Rust，否则原 Python（默认）")
     p.set_defaults(func=cmd_score)
 
     p = sub.add_parser("exif", help="回填 EXIF（快门/ISO/光圈/焦距/EV…）")
@@ -1691,7 +1777,8 @@ def main():
         a1 = argparse.Namespace(db=args.db, src=args.src, recursive=args.recursive)
         n = cmd_scan(a1)
         a2 = argparse.Namespace(db=args.db, jobs=args.jobs, conf=args.conf,
-                                imgsz=args.imgsz, model=args.model, limit=0, retry=False)
+                                imgsz=args.imgsz, model=args.model, limit=0, retry=False,
+                                onnx=getattr(args, "onnx", None))
         cmd_process(a2)
         cmd_group(argparse.Namespace(db=args.db, gap=3.0, rebuild=False))
         cmd_score(argparse.Namespace(db=args.db))

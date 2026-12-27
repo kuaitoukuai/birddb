@@ -16,10 +16,18 @@
     python photo_enhance.py run --id 17879
     python photo_enhance.py run --ids 17879,17163 --profile natural
     python photo_enhance.py run --id 123 --sr x4v3 --sr-max-input 768
+    python photo_enhance.py run --id 21276 --sr x4plus --device auto --sr-max-input 768
+    python photo_enhance.py showcase --ids 21276,15597 --out-dir <目录>  # 重点片：x4plus 成片 + 对照拼图 + 报告
     python photo_enhance.py list --id 17879
     python photo_enhance.py stats
     python photo_enhance.py models
     python photo_enhance.py download-models
+
+设备选择（--device auto|cpu|cuda）
+----------------------------------
+auto：有可用 CUDA 时用 GPU，否则 CPU；cpu 强制 CPU；cuda 强制 GPU（无 CUDA 时明确报错）。
+权重总是先读到 CPU 再搬到目标设备；tensor 随模型设备搬运，结果统一回 CPU。
+CUDA 显存不足时给出可操作的中文提示（降 --sr-max-input / --tile 或改 --device cpu），不静默吞错。
 
 API（viewer 调用）
 -------------------
@@ -49,6 +57,7 @@ ENGINE_VERSION = "1.0.0"
 PROFILES = ("natural", "detail", "none")
 SR_MODELS = ("none", "x4v3", "x4plus")
 SR_SCALE = 4
+DEVICE_CHOICES = ("auto", "cpu", "cuda")
 
 # 官方权重；下载镜像只用于拿不到 github release 的网络，下载后都会做 SHA-256 校验。
 # 来源：https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0 与 v0.1.0
@@ -454,11 +463,62 @@ def download_models(kind=None, verbose=True):
             raise RuntimeError("下载 %s 失败：%s" % (k, last_err))
 
 
-def load_sr_model(kind, threads=None, tile=256, tile_pad=16):
-    """返回 (model, device)。只加载一次由调用方复用；不依赖 basicsr/realesrgan 包。"""
+def resolve_device(device="auto"):
+    """把 auto/cpu/cuda 解析为实际使用的设备字符串（'cpu' 或 'cuda'）。
+
+    - auto：torch.cuda.is_available() 为真用 'cuda'，否则 'cpu'；
+    - cpu：总是 'cpu'；
+    - cuda：强制 GPU；当前 torch 没有可用 CUDA 时抛 RuntimeError（不静默回退）。
+    只决定设备，不加载权重、不分配显存。
+    """
+    d = "auto" if device is None else str(device).strip().lower()
+    if d not in DEVICE_CHOICES:
+        raise ValueError("device must be one of %s (got %r)" % (DEVICE_CHOICES, device))
+    if d == "cpu":
+        return "cpu"
+    import torch
+    if torch.cuda.is_available():
+        return "cuda"
+    if d == "cuda":
+        raise RuntimeError(
+            "请求了 --device cuda，但当前 torch 没有可用 CUDA（torch=%s, torch.version.cuda=%s）。"
+            "请改用 --device cpu 或 --device auto；auto 在无 CUDA 的本机会走 CPU。"
+            % (getattr(torch, "__version__", "?"), getattr(getattr(torch, "version", None), "cuda", None)))
+    return "cpu"
+
+
+def _is_cuda_oom(exc):
+    """是否为 CUDA 显存不足（PyTorch 专用异常或带 out of memory 的 RuntimeError）。"""
+    import torch
+    oom_cls = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None) or getattr(torch, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    return "out of memory" in str(exc).lower()
+
+
+def oom_message(exc, tile=None, tile_pad=None, shape=None):
+    """CUDA 显存不足时的可操作提示（CLI 会连同原始异常打印）。"""
+    parts = []
+    if shape is not None and len(shape) >= 2:
+        parts.append("输入 %dx%d" % (int(shape[1]), int(shape[0])))
+    if tile is not None:
+        parts.append("tile=%s, tile_pad=%s" % (tile, tile_pad))
+    ctx = "，".join(parts)
+    first = (str(exc).splitlines() or [""])[0][:240]
+    return ("CUDA 显存不足（%s）。建议：降低 --sr-max-input（如 512/384）、减小 --tile（如 128）、"
+            "关闭其他占用 GPU 的程序，或改用 --device cpu（慢但稳）。原始错误：%s" % (ctx, first))
+
+
+def load_sr_model(kind, threads=None, tile=256, tile_pad=16, device="auto"):
+    """返回 (model, device)。device 为实际生效的 'cpu' 或 'cuda'。
+
+    只加载一次由调用方复用；不依赖 basicsr/realesrgan 包。权重始终先 torch.load 到 CPU，
+    再按 resolve_device(device) 搬到目标设备；不传 device 的旧调用 = auto（无 CUDA 即 CPU）。
+    """
     import torch
     if tile < 32 or tile_pad < 0 or tile_pad * 2 >= tile:
         raise ValueError("tile 必须 >= 64 且 tile_pad*2 < tile")
+    dev = resolve_device(device)
     p = _model_file(kind)
     if not os.path.isfile(p):
         raise FileNotFoundError("缺少超分权重 %s；先运行 python photo_enhance.py download-models" % p)
@@ -476,33 +536,74 @@ def load_sr_model(kind, threads=None, tile=256, tile_pad=16):
         sd = ck
     model = _build_model(kind)
     model.load_state_dict(sd, strict=True)
+    try:
+        model = model.to(torch.device(dev))
+    except Exception as e:
+        if dev == "cuda" and _is_cuda_oom(e):
+            raise RuntimeError(oom_message(e)) from e
+        raise
     model.eval()
-    return model, "cpu"
+    return model, dev
 
 
-def super_resolve(img, kind="x4v3", threads=None, tile=256, tile_pad=16, model=None):
-    """把 BGR uint8 超分 4x；分块带上下文 pad，避免大图爆内存。返回 BGR uint8。"""
+def super_resolve(img, kind="x4v3", threads=None, tile=256, tile_pad=16, model=None, device="auto"):
+    """把 BGR uint8 超分 4x；分块带上下文 pad，避免大图爆内存。返回 BGR uint8。
+
+    device：auto/cpu/cuda（见 resolve_device）。传入已加载 model 时默认沿用模型所在设备，
+    显式 device 与模型设备不同则先把模型搬过去。模型/tensor 都在目标设备上推理，
+    裁剪后的结果统一 .cpu().numpy()；CPU 路径的数值/顺序与旧版一致。
+    CUDA OOM 会转为带调参建议的 RuntimeError（不静默吞错、不自动偷偷换 CPU）。
+    """
     import torch
     import cv2
     import numpy as np
+    want = "auto" if device is None else str(device).strip().lower()
+    if want not in DEVICE_CHOICES:
+        raise ValueError("device must be one of %s (got %r)" % (DEVICE_CHOICES, device))
     if model is None:
-        model, _ = load_sr_model(kind, threads=threads)
+        model, dev_type = load_sr_model(kind, threads=threads, tile=tile, tile_pad=tile_pad, device=want)
+    else:
+        try:
+            cur = next(model.parameters()).device
+        except StopIteration:
+            cur = torch.device("cpu")
+        if want == "auto" or want == cur.type:
+            dev_type = cur.type
+        else:
+            dev_type = resolve_device(want)
+            if dev_type != cur.type:
+                try:
+                    model = model.to(torch.device(dev_type))
+                except Exception as e:
+                    if dev_type == "cuda" and _is_cuda_oom(e):
+                        raise RuntimeError(oom_message(e)) from e
+                    raise
+    dev = torch.device(dev_type)
     h, w = img.shape[:2]
     out = np.empty((h * SR_SCALE, w * SR_SCALE, 3), dtype=np.uint8)
     rgb_all = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    with torch.inference_mode():
-        for y in range(0, h, tile):
-            for x in range(0, w, tile):
-                y_end, x_end = min(h, y + tile), min(w, x + tile)
-                y0, x0 = max(0, y - tile_pad), max(0, x - tile_pad)
-                y1, x1 = min(h, y_end + tile_pad), min(w, x_end + tile_pad)
-                patch = rgb_all[y0:y1, x0:x1]
-                ten = torch.from_numpy(np.ascontiguousarray(patch)).permute(2, 0, 1).float().div_(255.0).unsqueeze(0)
-                result = model(ten)[0].clamp_(0.0, 1.0)
-                cy, cx = (y - y0) * SR_SCALE, (x - x0) * SR_SCALE
-                ch, cw = (y_end - y) * SR_SCALE, (x_end - x) * SR_SCALE
-                core = result[:, cy:cy + ch, cx:cx + cw].permute(1, 2, 0).mul_(255.0).add_(0.5).byte().cpu().numpy()
-                out[y * SR_SCALE:y_end * SR_SCALE, x * SR_SCALE:x_end * SR_SCALE] = cv2.cvtColor(core, cv2.COLOR_RGB2BGR)
+    try:
+        with torch.inference_mode():
+            for y in range(0, h, tile):
+                for x in range(0, w, tile):
+                    y_end, x_end = min(h, y + tile), min(w, x + tile)
+                    y0, x0 = max(0, y - tile_pad), max(0, x - tile_pad)
+                    y1, x1 = min(h, y_end + tile_pad), min(w, x_end + tile_pad)
+                    patch = rgb_all[y0:y1, x0:x1]
+                    ten = torch.from_numpy(np.ascontiguousarray(patch)).permute(2, 0, 1).float().div_(255.0).unsqueeze(0).to(dev)
+                    result = model(ten)[0].clamp_(0.0, 1.0)
+                    cy, cx = (y - y0) * SR_SCALE, (x - x0) * SR_SCALE
+                    ch, cw = (y_end - y) * SR_SCALE, (x_end - x) * SR_SCALE
+                    core = result[:, cy:cy + ch, cx:cx + cw].permute(1, 2, 0).mul_(255.0).add_(0.5).byte().cpu().numpy()
+                    out[y * SR_SCALE:y_end * SR_SCALE, x * SR_SCALE:x_end * SR_SCALE] = cv2.cvtColor(core, cv2.COLOR_RGB2BGR)
+    except Exception as e:
+        if dev_type == "cuda" and _is_cuda_oom(e):
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            raise RuntimeError(oom_message(e, tile=tile, tile_pad=tile_pad, shape=img.shape)) from e
+        raise
     return out
 
 
@@ -512,7 +613,8 @@ def _row_dict(row):
     return {k: row[k] for k in row.keys()}
 
 
-def _cache_key(photo, kind, pad, profile, denoise, target, exposure_ev, sr, sr_max_input):
+def _cache_key(photo, kind, pad, profile, denoise, target, exposure_ev, sr, sr_max_input, sr_device=None):
+    """sr_device='cuda' 单独成键（GPU/CPU 浮点可能差 1 LSB）；'cpu' 不加字段，保持旧 CPU 缓存命中。"""
     w = WEIGHTS.get(sr, {}) if sr != "none" else {}
     base = {
         "engine": ENGINE_VERSION, "photo": int(photo["id"]),
@@ -522,17 +624,21 @@ def _cache_key(photo, kind, pad, profile, denoise, target, exposure_ev, sr, sr_m
         "sr": sr, "sr_scale": SR_SCALE if sr != "none" else 1,
         "sr_weight_sha256": w.get("sha256", ""), "sr_max_input": int(sr_max_input),
     }
+    if sr != "none" and sr_device == "cuda":
+        base["sr_device"] = "cuda"
     return hashlib.sha1(json.dumps(base, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def enhance_photo(db, photo_id, kind="crop", profile="natural", pad=0.15,
                   denoise="auto", target=108.0, exposure_ev=0.0,
                   sr="none", sr_max_input=768, tile=256, tile_pad=16,
-                  threads=None, created_by="cli", force=False, verbose=False):
+                  threads=None, created_by="cli", force=False, verbose=False,
+                  device="auto"):
     """处理一张照片并登记 enhancements；返回 dict（缓存命中时 cached=True）。
 
     不修改 photos、labels、任何 AI 字段；输出是独立派生文件。
     `sr_max_input>0` 且当前成片最长边大于它时，会先用 INTER_AREA 缩到该上限再 4x。
+    device=auto/cpu/cuda 只影响超分步骤（见 resolve_device）；CPU 结果/缓存键与旧版一致。
     """
     import cv2
     if kind not in ("crop", "full"):
@@ -542,6 +648,10 @@ def enhance_photo(db, photo_id, kind="crop", profile="natural", pad=0.15,
     if sr not in SR_MODELS:
         raise ValueError("sr must be one of %s" % (SR_MODELS,))
     pad = max(0.0, min(3.0, float(pad)))
+    dev_req = "auto" if device is None else str(device).strip().lower()
+    if dev_req not in DEVICE_CHOICES:
+        raise ValueError("device must be one of %s (got %r)" % (DEVICE_CHOICES, device))
+    sr_dev = resolve_device(dev_req) if sr != "none" else None
     con = sqlite3.connect(db, timeout=60)
     con.row_factory = sqlite3.Row
     try:
@@ -553,7 +663,7 @@ def enhance_photo(db, photo_id, kind="crop", profile="natural", pad=0.15,
             raise ValueError("源文件已失效（online=0）")
         if not os.path.isfile(photo["path"]):
             raise FileNotFoundError("源文件不存在：%s" % photo["path"])
-        key = _cache_key(photo, kind, pad, profile, denoise, target, exposure_ev, sr, sr_max_input)
+        key = _cache_key(photo, kind, pad, profile, denoise, target, exposure_ev, sr, sr_max_input, sr_dev)
         if not force:
             old = con.execute("SELECT * FROM enhancements WHERE cache_key=?", (key,)).fetchone()
             if old and os.path.isfile(old["out_path"]):
@@ -578,7 +688,7 @@ def enhance_photo(db, photo_id, kind="crop", profile="natural", pad=0.15,
                 out = cv2.resize(out, (max(1, int(round(w * sc))), max(1, int(round(h * sc)))),
                                  interpolation=cv2.INTER_AREA)
                 sr_downscaled = 1
-            out = super_resolve(out, kind=sr, threads=threads, tile=tile, tile_pad=tile_pad)
+            out = super_resolve(out, kind=sr, threads=threads, tile=tile, tile_pad=tile_pad, device=sr_dev)
             sr_ms = int((time.time() - t_sr) * 1000)
         after = image_metrics(out)
 
@@ -590,6 +700,7 @@ def enhance_photo(db, photo_id, kind="crop", profile="natural", pad=0.15,
         q = 95
         params = {"engine": ENGINE, "engine_version": ENGINE_VERSION, "roi": roi, "finish": finfo,
                   "sr_model": sr, "sr_scale": SR_SCALE if sr != "none" else 1,
+                  "sr_device": sr_dev,
                   "sr_downscaled_input": bool(sr_downscaled), "sr_ms": sr_ms,
                   "decode_ms": decode_ms, "jpeg_quality": q}
         ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, q])
@@ -681,6 +792,230 @@ def stats(db):
             "avg_elapsed_ms": round(sum(times) / len(times), 1) if times else None}
 
 
+# ============================== 重点片 showcase（x4plus 精选 + 对照拼图） ==============================
+
+def _imread_bgr(path):
+    import cv2
+    import numpy as np
+    img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError("无法解码：%s" % path)
+    return img
+
+
+def _label_font(size):
+    from PIL import ImageFont
+    windir = os.environ.get("WINDIR") or "C:\\Windows"
+    for name in ("msyh.ttc", "msyhbd.ttc", "simhei.ttf", "arial.ttf"):
+        p = os.path.join(windir, "Fonts", name)
+        if os.path.isfile(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _pick_detail_xy(img, size=100, stride=10):
+    """在 SR 输入图里挑细节窗口（拉普拉斯方差最大的 size×size），只决定拼图下排看哪一块。"""
+    import cv2
+    import numpy as np
+    h, w = img.shape[:2]
+    size = max(1, min(int(size), w, h))
+    if w == size or h == size:
+        return max(0, (w - size) // 2), max(0, (h - size) // 2)
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    lap = cv2.Laplacian(g, cv2.CV_32F, ksize=3)
+    integ = cv2.integral(lap * lap)
+    best = (-1.0, (w - size) // 2, (h - size) // 2)
+    for y in range(0, h - size + 1, stride):
+        for x in range(0, w - size + 1, stride):
+            s = integ[y + size, x + size] - integ[y, x + size] - integ[y + size, x] + integ[y, x]
+            if s > best[0]:
+                best = (s, x, y)
+    return int(best[1]), int(best[2])
+
+
+def _write_showcase_sheet(path, title, panels, detail_xy, detail_size=100, panel_w=400):
+    """写可读对照拼图。panels=[(label, BGR 4x 图)]；上排整图（同宽），下排 1:1 细节（同尺寸）。
+
+    所有面板来自同一 SR 输入；x4 输出同尺寸。细节窗口由 detail_xy（SR 输入坐标）指定。
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageDraw
+    if not panels:
+        raise ValueError("panels 为空")
+    margin, gap, label_h, title_h = 16, 14, 26, 42
+    cols = len(panels)
+    ih, iw = panels[0][1].shape[:2]
+    overview_h = max(1, int(round(ih * float(panel_w) / float(iw))))
+    sheet_w = margin * 2 + cols * panel_w + (cols - 1) * gap
+    y_ov = margin + title_h
+    y_detail = y_ov + overview_h + label_h + gap + 10
+    sheet_h = y_detail + panel_w + label_h + margin
+    im = Image.new("RGB", (sheet_w, sheet_h), "white")
+    dr = ImageDraw.Draw(im)
+    f_title = _label_font(22)
+    f_label = _label_font(17)
+    dr.text((margin, margin + 4), title, fill=(20, 20, 20), font=f_title)
+    dx, dy = int(detail_xy[0]), int(detail_xy[1])
+    ds = max(1, int(detail_size))
+    for i, (label, img) in enumerate(panels):
+        x = margin + i * (panel_w + gap)
+        ov = cv2.resize(img, (panel_w, overview_h), interpolation=cv2.INTER_AREA)
+        im.paste(Image.fromarray(cv2.cvtColor(ov, cv2.COLOR_BGR2RGB)), (x, y_ov))
+        dr.text((x, y_ov + overview_h + 4), label, fill=(30, 30, 30), font=f_label)
+        det = img[dy * SR_SCALE:(dy + ds) * SR_SCALE, dx * SR_SCALE:(dx + ds) * SR_SCALE]
+        if det.shape[0] != panel_w or det.shape[1] != panel_w:
+            det = cv2.resize(det, (panel_w, panel_w), interpolation=cv2.INTER_AREA)
+        im.paste(Image.fromarray(cv2.cvtColor(det, cv2.COLOR_BGR2RGB)), (x, y_detail))
+        dr.text((x, y_detail + panel_w + 4), label + "  ·  1:1 detail", fill=(30, 30, 30), font=f_label)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if path.lower().endswith((".jpg", ".jpeg")):
+        im.save(path, quality=93, subsampling=0)
+    else:
+        im.save(path)
+
+
+def showcase_photos(db, ids, out_dir=None, sr="x4plus", device="auto", kind="crop",
+                    profile="natural", pad=0.15, denoise="auto", target=108.0, exposure_ev=0.0,
+                    sr_max_input=768, tile=256, tile_pad=16, threads=None, force=False,
+                    compare=True, detail_size=100, detail_xy=None, prefix="p4_showcase",
+                    verbose=True):
+    """重点片流程：对 ids 生成 sr 成片（默认 x4plus）+ 整图/1:1 对照拼图 + Markdown/JSON 报告。
+
+    对照栏：原片 Lanczos x4 / 原像素 nearest x4 /（可选）x4v3 / 目标模型。
+    只新增 enhancements 与 out_dir 文件，不改 photos 的评分/物种字段，也不改原件。
+    返回 {"items": [...], "report": md, "json": json, "sheets": [...]}。
+    """
+    if sr not in ("x4v3", "x4plus"):
+        raise ValueError("showcase 的 sr 只能是 x4v3 或 x4plus（sr=none 没有可对照的超分）")
+    import cv2
+    ids = [int(x) for x in ids]
+    if not ids:
+        raise ValueError("showcase 至少需要一个 photo id")
+    if out_dir is None:
+        out_dir = os.path.join(ENH_DIR, "_showcase")
+    out_dir = os.path.abspath(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    src = sqlite3.connect(db, timeout=30)
+    src.row_factory = sqlite3.Row
+    try:
+        rows = {r["id"]: {"name": r["name"], "species": r["species_ai2"] or ""}
+                for r in src.execute("SELECT id,name,species_ai2 FROM photos WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)}
+    finally:
+        src.close()
+    if detail_size:
+        detail_size = int(detail_size)
+
+    items = []
+    for pid in ids:
+        common = dict(kind=kind, profile=profile, pad=pad, denoise=denoise, target=target,
+                      exposure_ev=exposure_ev, sr_max_input=sr_max_input, tile=tile, tile_pad=tile_pad,
+                      threads=threads, force=force, created_by="showcase")
+        d_main = enhance_photo(db, pid, sr=sr, device=device, verbose=verbose, **common)
+        d_nat = enhance_photo(db, pid, sr="none", **common)
+        d_cmp = None
+        if compare and sr != "x4v3":
+            d_cmp = enhance_photo(db, pid, sr="x4v3", device=device, **common)
+        nat = _imread_bgr(d_nat["out_path"])
+        h0, w0 = nat.shape[:2]
+        sr_input = nat
+        if sr_max_input and max(h0, w0) > int(sr_max_input):
+            sc = float(sr_max_input) / float(max(h0, w0))
+            sr_input = cv2.resize(nat, (max(1, int(round(w0 * sc))), max(1, int(round(h0 * sc)))),
+                                  interpolation=cv2.INTER_AREA)
+        hi, wi = sr_input.shape[:2]
+        up_lanczos = cv2.resize(sr_input, (wi * SR_SCALE, hi * SR_SCALE), interpolation=cv2.INTER_LANCZOS4)
+        up_nearest = cv2.resize(sr_input, (wi * SR_SCALE, hi * SR_SCALE), interpolation=cv2.INTER_NEAREST)
+        main_img = _imread_bgr(d_main["out_path"])
+        if main_img.shape[:2] != (hi * SR_SCALE, wi * SR_SCALE):
+            raise RuntimeError("成片尺寸与 SR 输入不一致：%s" % d_main["out_path"])
+        panels = [("Original · Lanczos x4", up_lanczos),
+                  ("Original pixels · nearest x4", up_nearest)]
+        if d_cmp is not None:
+            panels.append(("Real-ESRGAN x4v3 · %.1fs" % (_json_load(d_cmp["params_json"], {}).get("sr_ms", 0) / 1000.0),
+                           _imread_bgr(d_cmp["out_path"])))
+        panels.append(("Real-ESRGAN %s · %.1fs" % (sr, _json_load(d_main["params_json"], {}).get("sr_ms", 0) / 1000.0),
+                       main_img))
+        ds = max(1, min(int(detail_size or 100), wi, hi))
+        if detail_xy is None:
+            dxy = _pick_detail_xy(sr_input, ds)
+        else:
+            dxy = (max(0, min(wi - ds, int(detail_xy[0]))), max(0, min(hi - ds, int(detail_xy[1]))))
+        sheet_name = "%s_%d_%s.jpg" % (prefix, pid, sr)
+        sheet_path = os.path.join(out_dir, sheet_name)
+        title = "photo #%d | %s | input %dx%d -> SR input %dx%d -> x4 %dx%d | detail %dx%d @ (%d,%d)" % (
+            pid, sr, w0, h0, wi, hi, wi * SR_SCALE, hi * SR_SCALE, ds, ds, dxy[0], dxy[1])
+        _write_showcase_sheet(sheet_path, title, panels, dxy, detail_size=ds)
+        mp = _json_load(d_main["params_json"], {})
+        it = {
+            "photo_id": pid, "name": rows.get(pid, {}).get("name", ""), "species": rows.get(pid, {}).get("species", ""),
+            "sr": sr, "sr_device": mp.get("sr_device") or "cpu", "sr_ms": mp.get("sr_ms"),
+            "elapsed_ms": d_main["elapsed_ms"], "cached": bool(d_main.get("cached")),
+            "width": d_main["width"], "height": d_main["height"],
+            "sr_input_w": wi, "sr_input_h": hi, "sr_was_downscaled": bool(d_main.get("sr_was_downscaled")),
+            "out_path": d_main["out_path"], "natural_path": d_nat["out_path"],
+            "sheet": sheet_path, "sheet_rel": sheet_name,
+            "detail_xy": [dxy[0], dxy[1]], "detail_size": ds,
+            "enhancement_id": d_main["id"],
+            "compare_x4v3": (None if d_cmp is None else {
+                "out_path": d_cmp["out_path"], "sr_ms": _json_load(d_cmp["params_json"], {}).get("sr_ms"),
+                "enhancement_id": d_cmp["id"], "cached": bool(d_cmp.get("cached"))}),
+        }
+        items.append(it)
+        if verbose:
+            print("  ✓ photo %s %s → %s（%dx%d，SR %s ms，拼图 %s）" % (
+                pid, it["species"], os.path.basename(d_main["out_path"]), it["width"], it["height"], it["sr_ms"], sheet_name))
+
+    now = _now()
+    report = os.path.join(out_dir, prefix + "_report.md")
+    lines = ["# 重点片超分精选报告（showcase）", "",
+             "- 生成时间：%s" % now,
+             "- 请求设备：%s → 实际超分设备：%s（本机 torch.cuda.is_available=%s）" % (
+                 device, "、".join(sorted({i["sr_device"] for i in items})), _cuda_available_text()),
+             "- 模型：Real-ESRGAN %s；对照：Lanczos x4 / 原像素 nearest x4%s" % (
+                 sr, " / Real-ESRGAN x4v3" if any(i["compare_x4v3"] for i in items) else ""),
+             "- 输入：kind=%s，profile=%s，pad=%s，denoise=%s，sr_max_input=%s，tile=%s，tile_pad=%s，threads=%s" % (
+                 kind, profile, pad, denoise, sr_max_input, tile, tile_pad, threads),
+             "", "| photo | 物种 | 原文件 | 成片尺寸 | SR 输入 | SR 用时 | 总用时 | 成片 |",
+             "|---:|---|---|---|---|---:|---:|---|"]
+    for it in items:
+        lines.append("| %s | %s | %s | %dx%d | %dx%d | %s ms | %s ms | [JPG](%s) |" % (
+            it["photo_id"], it["species"], it["name"], it["width"], it["height"], it["sr_input_w"], it["sr_input_h"],
+            it["sr_ms"], it["elapsed_ms"], os.path.basename(it["out_path"])))
+    lines += ["", "拼图：上排是整图等比缩小（各栏同宽），下排是同一块细节在最终 4x 分辨率下的 1:1 像素（裁自 SR 输出）。"
+                  "对照栏包含原片 Lanczos 4x、原像素 nearest 4x、可选 x4v3、以及目标模型；所有栏位都来自同一 SR 输入、输出同尺寸。", ""]
+    for it in items:
+        lines += ["## photo %s · %s · %s" % (it["photo_id"], it["species"], it["name"]), "",
+                  "![photo %s %s 对照](%s)" % (it["photo_id"], it["sr"], it["sheet_rel"]), "",
+                  "- 成片：`%s`" % it["out_path"], "- 细节窗口（SR 输入坐标，%d×%d）：(%d, %d)" % (
+                      it["detail_size"], it["detail_size"], it["detail_xy"][0], it["detail_xy"][1]),
+                  "- 成片登记 enhancement #%s；SR 用时 %s ms；总耗时 %s ms；缓存命中=%s" % (
+                      it["enhancement_id"], it["sr_ms"], it["elapsed_ms"], it["cached"]), ""]
+    lines += ["## 使用边界（重要）", "",
+              "- 超分只适合**展示/打印**。它不增加真实光学信息，可能把羽毛、眼、喙缘的模糊纹理“补”成看似清晰的细节（幻觉）；不能作为物种鉴定依据。",
+              "- 物种判断、评分与识别仍以未增强原件/原裁切为准（enhancements 只写独立派生文件，不改 photos 的评分/物种字段）。",
+              "- `--device auto` 在本机无 CUDA 时走 CPU；有 CUDA 时才会用 GPU。GPU 显存不足请降 `--sr-max-input` / `--tile` 或强制 `--device cpu`。",
+              "- 本报告由 `photo_enhance.py showcase` 生成；对照拼图里的数字是本轮实测，不能当作跨机器保证。", ""]
+    with open(report, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    jpath = os.path.join(out_dir, prefix + "_showcase.json")
+    with open(jpath, "w", encoding="utf-8") as f:
+        json.dump({"generated_at": now, "device_requested": device, "sr": sr, "out_dir": out_dir,
+                   "items": items}, f, ensure_ascii=False, indent=1)
+    return {"items": items, "report": report, "json": jpath, "sheets": [i["sheet"] for i in items]}
+
+
+def _cuda_available_text():
+    try:
+        import torch
+        return str(bool(torch.cuda.is_available()))
+    except Exception as e:
+        return "不可用（%s）" % type(e).__name__
+
+
 def main():
     ap = argparse.ArgumentParser(description="鸟片库非破坏性后期增强（保真校色/降噪/锐化 + 可选 Real-ESRGAN 4x）")
     ap.add_argument("--db", default=DEFAULT_DB)
@@ -697,12 +1032,37 @@ def main():
     p.add_argument("--target", type=float, default=108.0, help="自动曝光目标中位亮度（0-255）")
     p.add_argument("--exposure-ev", type=float, default=0.0, help="手动曝光偏移（EV，正=更亮，默认 0）")
     p.add_argument("--sr", choices=SR_MODELS, default="none", help="none / x4v3(快) / x4plus(慢)")
+    p.add_argument("--device", choices=DEVICE_CHOICES, default="auto",
+                   help="超分设备：auto（有 CUDA 用 GPU，否则 CPU）/ cpu / cuda（无 CUDA 时明确报错）")
     p.add_argument("--sr-max-input", type=int, default=768, help="超分前成片最长边上限；0=不缩小")
     p.add_argument("--tile", type=int, default=256)
     p.add_argument("--tile-pad", type=int, default=16)
     p.add_argument("--threads", type=int, default=None)
     p.add_argument("--force", action="store_true", help="忽略同参数缓存重新生成")
     p.add_argument("--json", action="store_true", help="stdout 输出 JSON")
+
+    p = sub.add_parser("showcase", help="重点片：x4plus 成片 + 对照拼图（原片/x4v3/x4plus）+ Markdown 报告")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--id", type=int)
+    g.add_argument("--ids", help="逗号分隔的 photo id")
+    p.add_argument("--out-dir", default=None, help="输出目录（默认 enhanced/_showcase）")
+    p.add_argument("--prefix", default="showcase", help="报告/拼图文件名前缀（默认 showcase）")
+    p.add_argument("--sr", choices=("x4v3", "x4plus"), default="x4plus", help="目标模型（默认 x4plus）")
+    p.add_argument("--device", choices=DEVICE_CHOICES, default="auto")
+    p.add_argument("--kind", choices=("crop", "full"), default="crop")
+    p.add_argument("--pad", type=float, default=0.15)
+    p.add_argument("--profile", choices=PROFILES, default="natural")
+    p.add_argument("--denoise", default="auto")
+    p.add_argument("--target", type=float, default=108.0)
+    p.add_argument("--exposure-ev", type=float, default=0.0)
+    p.add_argument("--sr-max-input", type=int, default=768)
+    p.add_argument("--tile", type=int, default=256)
+    p.add_argument("--tile-pad", type=int, default=16)
+    p.add_argument("--threads", type=int, default=None)
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--no-compare", action="store_true", help="不额外生成 x4v3 对照/不登记 x4v3（拼图仍含原片 Lanczos/nearest）")
+    p.add_argument("--detail-size", type=int, default=100, help="下排 1:1 细节窗口的输入边长（px，默认 100→4x 后 400）")
+    p.add_argument("--detail-xy", default=None, help="细节窗口左上角（SR 输入坐标）x,y；默认自动挑最锐的窗口")
 
     p = sub.add_parser("list", help="列出增强成片")
     p.add_argument("--id", type=int, default=None)
@@ -731,7 +1091,7 @@ def main():
                 d = enhance_photo(a.db, pid, kind=a.kind, profile=a.profile, pad=a.pad,
                                   denoise=a.denoise, target=a.target, exposure_ev=a.exposure_ev,
                                   sr=a.sr, sr_max_input=a.sr_max_input, tile=a.tile, tile_pad=a.tile_pad,
-                                  threads=a.threads, force=a.force, verbose=not a.json)
+                                  threads=a.threads, force=a.force, verbose=not a.json, device=a.device)
                 d["name"] = names.get(pid, "")
                 results.append(d)
             except Exception as e:
@@ -743,6 +1103,23 @@ def main():
             print(json.dumps(results, ensure_ascii=False, indent=1))
         else:
             print("完成 %d 张。" % len(results))
+        return
+    if a.cmd == "showcase":
+        ids = [a.id] if a.id is not None else [int(x) for x in a.ids.split(",") if x.strip()]
+        dxy = None
+        if a.detail_xy:
+            parts = [int(v) for v in a.detail_xy.replace("，", ",").replace(" ", ",").split(",") if v.strip()]
+            if len(parts) != 2:
+                ap.error("--detail-xy 需要两个整数：x,y")
+            dxy = (parts[0], parts[1])
+        out = showcase_photos(a.db, ids, out_dir=a.out_dir, sr=a.sr, device=a.device, kind=a.kind,
+                              profile=a.profile, pad=a.pad, denoise=a.denoise, target=a.target,
+                              exposure_ev=a.exposure_ev, sr_max_input=a.sr_max_input, tile=a.tile,
+                              tile_pad=a.tile_pad, threads=a.threads, force=a.force,
+                              compare=not a.no_compare, detail_size=a.detail_size, detail_xy=dxy,
+                              prefix=a.prefix)
+        print("报告：%s" % out["report"])
+        print("JSON：%s" % out["json"])
         return
     if a.cmd == "list":
         rows = list_enhancements(a.db, a.id, a.limit)

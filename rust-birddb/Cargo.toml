@@ -1,8 +1,8 @@
 [package]
 name = "birddb-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Pure-Rust read-only analysis core for the bird photo library (native Windows SQLite, no Python)"
+description = "Pure-Rust SQLite analysis core for the bird photo library: read-only analytics + native group/score"
 license = "MIT"
 
 [dependencies]

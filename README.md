@@ -8,6 +8,7 @@
 > **📷 后期处理：[`后期处理调研_20261215.md`](后期处理调研_20261215.md)**（调研；v3.7.0 已落地 `photo_enhance.py`）
 > **🚀 增强与加速：[`增强与加速_20261227.md`](增强与加速_20261227.md)**（v3.6.0 → v3.7.0：保真后期、Real-ESRGAN 4x、纯 Rust 读库、API 提速、基准与备选方案）
 > **🧮 综合评分后置：[`综合评分后置_20261227.md`](综合评分后置_20261227.md)**（v3.8.0：旧 `score` 只是 L2 早期技术分；新 `score_final` 在鸟眼/姿态/美学/TOPIQ 等全部细项后计算，六维透明拆解）
+> **⚙️ P1–P4 落地：[`P1-P4落地报告_20261228.md`](P1-P4落地报告_20261228.md)**（v3.9.0：ONNX Runtime/OpenVINO 对拍、Rust 原生 group/score、RawTherapee 真 RAW A/B、GPU/showcase/x4plus/SwinIR/SPAN 对照）
 
 把「选鸟片」从一次性脚本变成**可累积的资产**：每张照片只分析一次，之后所有筛选、导出、统计都走数据库。
 
@@ -21,10 +22,11 @@
 - **v3.7.0 新增非破坏性后期成片**：保真提亮/高 ISO 降噪/温和锐化 + 可选 Real-ESRGAN 4x；成片登记在 `enhancements` 表，不覆盖原件，不改识别或评分
 - **v3.7.0 新增纯 Rust 只读核心 `birddb-rs 0.2.0`**：不启动 Python，直接读 Windows 自带的 `winsqlite3.dll`；看板的元数据/报表/统计/物种/时间表冷查询提速 4–7 倍，热缓存约 1 ms（Flask test client 内；真实 HTTP 约 3–27 ms）
 - **v3.8.0 综合评分后置**：旧 `score` 是 L2 早期技术分（只含对焦/占比/检测置信/曝光）；真正的综合分 `score_final` 在鸟眼/姿态/美学/光线/构图/TOPIQ/物种可信度等全部完成后计算（六维权重透明可调）；看板默认按 v2 排序/筛选/展示拆解，旧分原值保留
+- **v3.9.0 P1–P4 落地**：① YOLO/BirdTrace/TOPIQ 可选 `--onnx`（ORT；OpenVINO 实验更快，默认 PT 不变）；② `birddb-rs 0.3.0` 原生写回 `group`/`score`，`birddb.py` `--engine auto` 自动派发（golden 全库 0 差异）；③ RawTherapee 5.13 真 RAW 开发包装 + 12 张 A/B；④ x4plus 支持 `--device auto|cpu|cuda` 与 `showcase` 精选流程，完成 SwinIR-M/SPAN CPU 实测对照（默认仍 x4v3）
 
 ---
 
-## 常用命令速查（v3.8.0）
+## 常用命令速查（v3.9.0）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -55,11 +57,29 @@ PYTHONIOENCODING=utf-8 "$PY" photo_enhance.py run --id 15597 --sr x4v3     # 可
 PYTHONIOENCODING=utf-8 "$PY" photo_enhance.py download-models             # 首次需下权重（SHA-256 校验）
 PYTHONIOENCODING=utf-8 "$PY" photo_enhance.py list                        # 看成片登记
 
-# —— 纯 Rust 只读分析（v3.7.0，可选；不装 Python 也能单独跑）——
-# 先 cargo build --release --manifest-path rust-birddb/Cargo.toml（Windows 自带 winsqlite3.dll）
-rust-birddb\target\release\birddb-rs.exe 鸟片库.db status
-rust-birddb\target\release\birddb-rs.exe 鸟片库.db species
-rust-birddb\target\release\birddb-rs.exe 鸟片库.db top 60 --out top60.csv
+# —— 纯 Rust 只读分析（v3.7.0）+ 原生写回 group/score（v3.9.0）——
+# 构建：$env:CARGO_TARGET_DIR='C:\Users\admin\birdrs-target'; cargo build --release --offline --manifest-path rust-birddb/Cargo.toml
+$rs = 'C:\Users\admin\birdrs-target\release\birddb-rs.exe'; $db = '.\鸟片库.db'
+& $rs $db status; & $rs $db species; & $rs $db top 60 --out top60.csv
+& $rs $db score                         # 原生重算旧技术分 v1（先备份！）
+& $rs $db group --rebuild --gap 3.0     # 原生重建连拍分组（先备份！）
+python birddb.py score --engine auto    # auto=有 birddb-rs 则 Rust；--engine python 强制旧路径
+
+# —— P1 推理加速（可选 ONNX Runtime；默认 PyTorch 不变）——
+python onnx_export.py --only all        # 导出到 _external/onnx（可重导，不入 git）
+python birddb.py process --onnx --jobs 6 --imgsz 1280   # YOLO 检测 ORT
+python species_bt.py --onnx --threads 6 --redo --limit 20
+python topiq_score.py run --onnx --threads 6 --limit 20
+python onnx_benchmark.py --section parity --out bench_onnx.json  # 对拍/延迟
+
+# —— P3 真 RAW（RawTherapee 5.13 便携包在 _external/rawtherapee）——
+python raw_develop.py --ids 21276,20659 --out-dir enhanced/raw
+# 复刻 A/B 需传 --profile E:\@@个人项目\望远镜2026.12.10\ops_p1234_1227\p3_raw_profile\Auto-Matched_ISO_Medium_no_lens.pp3
+
+# —— P4 重点片 x4plus / 超分对照 ——
+python photo_enhance.py showcase --id 21276 --out-dir enhanced/_showcase --device auto
+python photo_enhance.py run --id 21276 --sr x4plus --device auto --sr-max-input 512
+python superres_bench.py --out-dir benchmark_superres --threads 4 --runs 2   # 需已下载 spandrel/权重，见报告
 
 # —— 数据维护 ——
 PYTHONIOENCODING=utf-8 "$PY" birddb.py backup        # 备份（带 schema 版本）
@@ -104,8 +124,12 @@ birdbench.py         真值基准
 
 pipeline.py          一键流水线（14 步：L7 末步 final_score 后置综合评分）
 final_score.py       后置综合评分 v2：late-fusion-v1 六维透明拆解（v3.8.0）
-photo_enhance.py     非破坏性后期：保真调色/降噪/锐化 + 可选 Real-ESRGAN 4x（v3.7.0）
-rust-birddb/         纯 Rust 只读 CLI 0.2.0：status / species / csv / top（v3.7.0）
+onnx_models.py / onnx_export.py / onnx_benchmark.py  可选 ONNX Runtime 推理、导出、精度/延迟对拍（v3.9.0）
+rust_accel.py        birddb.py → birddb-rs 的 group/score 派发桥（v3.9.0）
+raw_develop.py       RawTherapee 真 RAW → JPEG/TIFF16 开发包装（v3.9.0）
+superres_bench.py    x4v3/x4plus/SwinIR-M/SPAN 同输入 CPU 对照（v3.9.0）
+photo_enhance.py     非破坏性后期：保真调色/降噪/锐化 + 可选 Real-ESRGAN 4x；auto/cpu/cuda + showcase（v3.9.0）
+rust-birddb/         纯 Rust CLI 0.3.0：status/species/top 只读 + group/score 原生写回（v3.9.0）
 release.py           版本管理（8 项校验）
 ```
 
@@ -728,7 +752,7 @@ PYTHONIOENCODING=utf-8 "$PY" make_tool_report.py
 
 ## 版本管理
 
-**当前版本：`v3.8.0`（2026-12-27）· 数据库 schema：`v12`**
+**当前版本：`v3.9.0`（2026-12-28）· 数据库 schema：`v12`**
 
 ```bash
 PYTHONIOENCODING=utf-8 "$PY" birddb.py version
@@ -741,7 +765,7 @@ PYTHONIOENCODING=utf-8 "$PY" release.py check
 - 版本号定义在 `_version.py`，改版本只改这一个文件，其他脚本 import
 - 主版本＝形态变化（脚本→数据库 v1.0.0）；次版本＝新能力链；修订号＝小修/统计/文档
 - 数据库 schema 版本独立（`PRAGMA user_version`），与项目版本解耦；`connect()` 自动补列建表并写版本号
-- 当前仓库是 git（分支 master，tag 到 v3.8.0）；历史基线 v3.6.0 / v3.7.0 均可检出
+- 当前仓库是 git（分支 master，tag 到 v3.9.0）；历史基线 v3.6.0 / v3.7.0 / v3.8.0 均可检出
 
 **近期版本**（完整历史见 [`CHANGELOG.md`](CHANGELOG.md)）：
 
@@ -756,6 +780,7 @@ PYTHONIOENCODING=utf-8 "$PY" release.py check
 | v3.6.0 | 12-25 | 12-24 新批次 + 漏检救回 67 张 + 物种拍摄时间表 |
 | **v3.7.0** | **12-27** | **非破坏性保真后期 + Real-ESRGAN 4x（直接 PyTorch 权重）；纯 Rust `birddb-rs 0.2.0` 原生读 SQLite；看板聚合缓存，API 冷查询快 4–7 倍；schema v11 补记 v10 + `enhancements` 表** |
 | **v3.8.0** | **12-27** | **综合评分后置：旧 `score` 保留为 L2 早期技术分；新增 `score_final` 六维透明拆解（清晰 25 / 鸟眼姿态 15 / 美学 25 / 技术曝光 10 / 主体 10 / 物种可信 15），全部 9,106 张有鸟重算；流水线加 `aesthetic_norm`+`final_score`；看板默认 v2 排序/筛选/拆解，schema v12** |
+| **v3.9.0** | **12-28** | **P1–P4 落地：ONNX Runtime 三模型可选后端（ORT 模型段约 1.19×，OpenVINO 更快仅实验）；纯 Rust 0.3.0 原生 group/score（golden 0 差异）+ Python auto 派发；RawTherapee 5.13 真 RAW 12 张 A/B；x4plus auto/cpu/cuda + showcase，SwinIR/SPAN 对照** |
 
 **发版**：改 `_version.py` → 升 `SCHEMA_VERSION`（若动表）→ 更新 `CHANGELOG.md` / `README.md` → `pytest` + `release.py check` → commit + `release.py tag`。
 
