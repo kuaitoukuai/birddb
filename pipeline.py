@@ -16,7 +16,10 @@
     L4  birdpose    鸟眼关键点 + 头部锐度 + 飞版动作
     L5  ai_arbitrate AI 连拍组裁决（物种，需 API）
     L6  ai_extra    AI 七维判断（年龄/性别/姿态/生境/羽色/行为/可辨识度，需 API）
+    L6  ai_extra2   AI 生态美学（美学/光线/构图/环境，需 API）
+    L6  aesthetic_norm  AI 美学分归一化（全库/组内百分位）
     L7  knowledge   知识库沉淀
+    L7  final_score 后置综合评分 v2：全部详细指标完成后才算（写 score_final，不改旧 score）
 
 用法：
     python pipeline.py status                # 看当前断在哪
@@ -95,8 +98,19 @@ STEPS = [
      ["ai_extra2.py", "--jobs", "{ai_jobs}", "--group-images", "3"],
      "SELECT COUNT(*) FROM photos WHERE online=1 AND status='bird' AND IFNULL(ai_extra2_at,'')=''"),
 
+    ("aesthetic_norm", "L6", "AI 美学分归一化（全库/组内百分位）",
+     ["aesthetic_norm.py"],
+     "SELECT COUNT(*) FROM photos WHERE online=1 AND status='bird' AND ai_aesthetic IS NOT NULL "
+     "AND (ai_aes_norm IS NULL OR ai_aes_in_group IS NULL)"),
     ("knowledge", "L7", "知识库沉淀",
      ["knowledge_build.py", "--export-csv"], None),
+    ("final_score", "L7", "后置综合评分 v2（细项完成后）",
+     ["final_score.py"],
+     "SELECT COUNT(*) FROM photos WHERE online=1 AND status='bird' "
+     "AND q_focus IS NOT NULL AND q_head IS NOT NULL AND topiq IS NOT NULL "
+     "AND ai_aesthetic IS NOT NULL AND ai_aes_norm IS NOT NULL AND ai_aes_in_group IS NOT NULL "
+     "AND pose_at IS NOT NULL AND ai_extra_at IS NOT NULL AND ai_extra2_at IS NOT NULL "
+     "AND score_final IS NULL"),
 ]
 
 # 只跑 AI 相关
@@ -130,7 +144,8 @@ def build_cmd(step, a):
     src = a.scan or "I:/DCIM"
     cmd = [PY] + [t.format(src=src, jobs=a.jobs, ai_jobs=a.ai_jobs, samples=a.samples)
                   for t in tmpl]
-    if a.limit and key not in ("scan", "group", "score", "ensemble", "knowledge", "ai_arbitrate"):
+    if a.limit and key not in ("scan", "group", "score", "ensemble", "knowledge", "ai_arbitrate",
+                               "aesthetic_norm", "final_score"):
         # 这些脚本支持 --limit
         cmd += ["--limit", str(a.limit)]
     # 只重试失败项：把开关透传给支持它的 AI 脚本

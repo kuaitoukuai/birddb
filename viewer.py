@@ -413,6 +413,7 @@ def _build_where(a):
             return None
 
     for key, col, op in (("score_min", "p.score", ">="), ("score_max", "p.score", "<="),
+                         ("final_min", "p.score_final", ">="), ("final_max", "p.score_final", "<="),
                          ("box_min", "p.box_long", ">="), ("box_max", "p.box_long", "<="),
                          ("iso_min", "p.iso", ">="), ("iso_max", "p.iso", "<=")):
         v = fnum(key)
@@ -618,10 +619,12 @@ def _build_where(a):
 
 
 ORDER_MAP = {
+    # v3.8.0：默认按全部细项完成后的综合分 v2；旧 L2 技术分保留为 score
+    "final": "p.score_final DESC NULLS LAST, p.score DESC NULLS LAST, p.id",
     "score": "p.score DESC NULLS LAST, p.id",
     "time": "p.shot_at DESC, p.id DESC",
     "time_asc": "p.shot_at ASC, p.id ASC",
-    "group": "p.group_id ASC, p.score DESC",
+    "group": "p.group_id ASC, p.score_final DESC NULLS LAST, p.score DESC, p.id",
     "box": "p.box_long DESC NULLS LAST, p.id",
     "conf": "p.species_ens_p DESC NULLS LAST, p.species_bt_p DESC NULLS LAST, p.id",
     "btconf": "p.species_bt_p DESC NULLS LAST, p.id",
@@ -652,13 +655,13 @@ def api_list():
         size = 60
 
     w, args, mk = _build_where(a)
-    order = ORDER_MAP.get((a.get("order") or "score").strip(), ORDER_MAP["score"])
+    order = ORDER_MAP.get((a.get("order") or "final").strip(), ORDER_MAP["final"])
 
     c = con()
     total = c.execute(
         "SELECT COUNT(*) FROM photos p LEFT JOIN labels l ON l.photo_id=p.id " + w, args).fetchone()[0]
     rows = c.execute("""
-        SELECT p.id,p.name,p.group_id,p.score,p.box_long,p.shot_at,p.online,p.mtime,
+        SELECT p.id,p.name,p.group_id,p.score,p.score_final,p.box_long,p.shot_at,p.online,p.mtime,
                p.W,p.H,p.shutter,p.iso,p.fnum,p.focal,p.q_focus,p.conf,
                p.species_ai2,p.species_ai2_p,p.species_ai2_sci,p.species_ai2_vote,
                p.species_ai2_stab,p.species_ai2_run,
@@ -696,7 +699,8 @@ def api_list():
             sp_show, sp_p_show = d["species_alt"], d["species_alt_p"]
         items.append({
             "id": d["id"], "name": d["name"], "group_id": d["group_id"],
-            "score": d["score"], "box_long": d["box_long"], "shot_at": d["shot_at"],
+            "score": d["score"], "score_final": d["score_final"],
+            "box_long": d["box_long"], "shot_at": d["shot_at"],
             "online": d["online"], "mtime": d["mtime"], "W": d["W"], "H": d["H"],
             "shutter": d["shutter"], "iso": d["iso"], "fnum": d["fnum"], "focal": d["focal"],
             "q_focus": d["q_focus"], "conf": d["conf"],
@@ -828,10 +832,10 @@ def api_export():
     import io
     a = request.args
     w, args, mk = _build_where(a)
-    order = ORDER_MAP.get((a.get("order") or "score").strip(), ORDER_MAP["score"])
+    order = ORDER_MAP.get((a.get("order") or "final").strip(), ORDER_MAP["final"])
     c = con()
     rows = c.execute("""
-        SELECT p.id,p.name,p.shot_at,p.group_id,p.status,p.score,p.box_long,
+        SELECT p.id,p.name,p.shot_at,p.group_id,p.status,p.score,p.score_final,p.box_long,
                p.species_ens,p.species_ens_p,p.species_ens_agree,
                p.species_bt,p.species_bt_p,
                p.species_ai,p.species_p,p.species_l14,p.species_l14_p,
@@ -844,7 +848,7 @@ def api_export():
     c.close()
     buf = io.StringIO()
     wr = csv.writer(buf)
-    wr.writerow(["id", "文件名", "拍摄时间", "组号", "状态", "综合分", "鸟框长边",
+    wr.writerow(["id", "文件名", "拍摄时间", "组号", "状态", "综合分（旧技术v1）", "后置综合分v2", "鸟框长边",
                  "融合物种", "融合置信", "模型一致",
                  "BirdTrace物种", "BirdTrace置信",
                  "b32物种", "b32置信", "l14物种", "l14置信", "373物种", "373置信",
@@ -854,7 +858,7 @@ def api_export():
                  "ISO", "快门", "光圈", "焦距", "对焦锐度",
                  "检测置信", "标注结论", "标注物种", "完整路径"])
     for r in rows:
-        wr.writerow([r["id"], r["name"], r["shot_at"], r["group_id"], r["status"], r["score"],
+        wr.writerow([r["id"], r["name"], r["shot_at"], r["group_id"], r["status"], r["score"], r["score_final"],
                      r["box_long"], r["species_ens"], r["species_ens_p"],
                      {1: "一致", 0: "不一致", -1: "单模型"}.get(r["species_ens_agree"], ""),
                      r["species_bt"], r["species_bt_p"],
@@ -1004,7 +1008,7 @@ def api_species():
     rows = [dict(r) for r in c.execute("""
         WITH f AS (
             SELECT p.id, p.%s AS sp, p.group_id, p.species_ai2_p, p.ai_aesthetic,
-                   p.score, p.shot_at
+                   p.score, p.score_final, p.shot_at
             FROM photos p
             WHERE p.online=1 AND p.status='bird'
               AND p.%s IS NOT NULL AND p.%s<>'' AND p.%s<>'无法判断'
@@ -1012,15 +1016,16 @@ def api_species():
             SELECT sp, COUNT(*) n, COUNT(DISTINCT group_id) g,
                    ROUND(AVG(species_ai2_p),3) ap,
                    ROUND(AVG(ai_aesthetic),1) aes,
-                   MAX(score) best, MIN(shot_at) t0, MAX(shot_at) t1
+                   MAX(score) best, MAX(score_final) best_final,
+                   MIN(shot_at) t0, MAX(shot_at) t1
             FROM f GROUP BY sp
         ), ranked AS (
             SELECT id, sp, ROW_NUMBER() OVER (
-                PARTITION BY sp ORDER BY score DESC NULLS LAST, id) rn
+                PARTITION BY sp ORDER BY score_final DESC NULLS LAST, score DESC NULLS LAST, id) rn
             FROM f
         )
-        SELECT agg.sp, agg.n, agg.g, agg.ap, agg.aes, agg.best, agg.t0, agg.t1,
-               ranked.id AS cover_id
+        SELECT agg.sp, agg.n, agg.g, agg.ap, agg.aes, agg.best, agg.best_final,
+               agg.t0, agg.t1, ranked.id AS cover_id
         FROM agg JOIN ranked ON ranked.sp=agg.sp AND ranked.rn=1
         ORDER BY agg.n DESC""" % (col, col, col, col))]
     for d in rows:
@@ -1048,13 +1053,14 @@ def api_report():
     dims = ("ai_age", "ai_sex", "ai_pose", "ai_habitat", "ai_quality",
             "ai_resident", "ai_protect", "ai_rarity", "ai_comp", "ai_light",
             "ai_env", "ai_plumage_cat", "action")
-    cols = list(dims) + ["online", "status", "shot_at", "species_ai2", "score",
+    cols = list(dims) + ["online", "status", "shot_at", "species_ai2", "score", "score_final",
                          "ai_aesthetic", "ai_extra_at", "ai_extra2_at"]
     rows = c.execute("SELECT %s FROM photos" % ",".join(cols)).fetchall()
     dists = {d: Counter() for d in dims}
     species_c = Counter()
     by_date = {}
     score_hist = Counter()
+    final_hist = Counter()
     aes_hist = Counter()
     protect_species = {}
     total = online_n = bird_n = n_extra = n_extra2 = 0
@@ -1077,6 +1083,9 @@ def api_report():
             sc = r["score"]
             if sc is not None:
                 score_hist[int(sc / 10) * 10] += 1
+            sf = r["score_final"]
+            if sf is not None:
+                final_hist[int(sf / 10) * 10] += 1
             aes = r["ai_aesthetic"]
             if aes is not None:
                 aes_hist[int(aes / 10) * 10] += 1
@@ -1107,6 +1116,7 @@ def api_report():
     out["species"] = [[v, n] for v, n in species_c.most_common(30)]
     out["by_date"] = [[d, v[0], v[1]] for d, v in sorted(by_date.items(), reverse=True)]
     out["score_hist"] = [[b, score_hist[b]] for b in sorted(score_hist)]
+    out["final_score_hist"] = [[b, final_hist[b]] for b in sorted(final_hist)]
     out["aesthetic_hist"] = [[b, aes_hist[b]] for b in sorted(aes_hist)]
     out["protect_species"] = {k: len(v) for k, v in protect_species.items()}
 

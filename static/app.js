@@ -15,7 +15,7 @@ function val(id){ const e=$(id); return e ? (e.value||'').trim() : ''; }
 function num(id){ const v=val(id); return v==='' ? '' : v; }
 
 /* ---------------- 筛选参数 ---------------- */
-const FILTERS = ['f_status','f_verdict','f_date_from','f_date_to','f_score_min','f_score_max',
+const FILTERS = ['f_status','f_verdict','f_date_from','f_date_to','f_final_min','f_final_max','f_score_min','f_score_max',
   'f_model','f_species','f_conf_min','f_conf_max','f_has','f_agree','f_box_min','f_box_max',
   'f_iso_min','f_iso_max','f_shutter','f_group','f_q','f_online','f_order','f_size',
   'f_action','f_eye','f_head_min','f_head_max','f_has_pose',
@@ -30,7 +30,7 @@ function params(extra){
   const p = new URLSearchParams();
   p.set('page', S.page); p.set('size', S.size);
   const map = {f_status:'status', f_verdict:'verdict', f_date_from:'date_from', f_date_to:'date_to',
-    f_score_min:'score_min', f_score_max:'score_max', f_model:'model', f_species:'species',
+    f_final_min:'final_min', f_final_max:'final_max', f_score_min:'score_min', f_score_max:'score_max', f_model:'model', f_species:'species',
     f_conf_min:'conf_min', f_conf_max:'conf_max', f_has:'has', f_agree:'agree',
     f_box_min:'box_min', f_box_max:'box_max', f_iso_min:'iso_min', f_iso_max:'iso_max',
     f_shutter:'shutter_max', f_group:'group', f_q:'q', f_online:'online', f_order:'order',
@@ -92,7 +92,8 @@ async function load(){
   g.innerHTML = S.items.map((x,i)=>{
     const v = x.verdict || '';
     const tag = v ? '<div class="tag '+v+'">'+(v==='pick'?'入选':v==='reject'?'剔除':'存疑')+'</div>' : '';
-    const sc = x.score!=null ? '<div class="badge">'+Math.round(x.score)+'</div>' : '';
+    const scv = x.score_final!=null ? x.score_final : x.score;
+    const sc = scv!=null ? '<div class="badge" title="综合分 v2（细项后置；无则显示旧技术分）">'+Math.round(scv)+'</div>' : '';
     const badges = [];
     if(x.species_ai2) badges.push('<i style="color:var(--acc)">AI</i>');
     if(x.species_ens) badges.push('<i>融合</i>');
@@ -379,11 +380,35 @@ function renderSpecies(d){
   $('lb_species').innerHTML = h;
 }
 
+function scoreV2Html(p){
+  if(p.score_final == null){
+    return '<h3 style="margin-top:10px">综合分 v2（细项后置）</h3>'+
+      '<div class="spbox" style="color:var(--fg3);font-size:12px">尚未计算：需要鸟眼/姿态、美学、TOPIQ 等细项完成后运行 '+
+      '<code>python final_score.py</code>。旧技术分 v1 仍保留。</div>';
+  }
+  let sp = {};
+  try { sp = JSON.parse(p.score_parts || '{}') || {}; } catch(e){}
+  const dims = sp.dims || {}, w = sp.weights || {};
+  const defs = [['clarity','清晰与细节'],['eye_pose','鸟眼与姿态'],['aesthetic','美学·构图·环境'],
+                ['technical','客观画质与曝光'],['subject','主体占比'],['species_trust','物种鉴定可信度']];
+  let h = '<h3 style="margin-top:10px">综合分 v2 拆解（细项完成后才评分）</h3>'+
+    '<div class="spbox ens"><div class="t">'+esc(p.score_final_ver||'late-fusion')+' · '+fmtN(p.score_final,1)+' / 100</div>';
+  for(const [k,label] of defs){
+    const v = Number(dims[k]||0), wt = Math.round(Number(w[k]||0)*100);
+    h += '<div class="t3" style="margin-top:4px">'+esc(label)+'　'+fmtN(v,1)+' × '+wt+'%</div>'+
+         '<div class="bar"><i style="width:'+Math.max(0,Math.min(100,v))+'%"></i></div>';
+  }
+  h += '<div class="t3" style="margin-top:5px;color:var(--fg3)">全部细项完成后重算；旧技术分 v1 保留用于历史对照，不是同一口径。</div></div>';
+  return h;
+}
+
 function renderPhoto(d){
   const p = d.photo;
   const rows = [
     ['ID', p.id], ['文件名', p.name], ['状态', p.status], ['在线', p.online?'是':'否（源文件失效）'],
-    ['拍摄时间', p.shot_at], ['连拍组', p.group_id], ['综合分', fmtN(p.score)],
+    ['拍摄时间', p.shot_at], ['连拍组', p.group_id],
+    ['旧技术分 v1（L2 早期）', fmtN(p.score)], ['综合分 v2（全部细项后置）', fmtN(p.score_final)],
+    ['综合分版本', p.score_final_ver], ['综合分计算时间', p.score_final_at],
     ['对焦锐度', fmtN(p.q_focus,3)], ['拉普拉斯', fmtN(p.q_lap,2)],
     ['检测置信', fmtN(p.conf,3)], ['鸟框长边', p.box_long?Math.round(p.box_long)+' px':'—'],
     ['鸟框占比', p.box_frac!=null?(p.box_frac*100).toFixed(2)+'%':'—'],
@@ -401,6 +426,7 @@ function renderPhoto(d){
     h += '<tr><td class="k">'+esc(k)+'</td><td class="v">'+esc(v)+'</td></tr>';
   }
   h += '</table>';
+  h += scoreV2Html(p);
   if(d.labels && d.labels.length){
     const l = d.labels[d.labels.length-1];
     h += '<h3 style="margin-top:10px">人工标注（labels）</h3><table>'+
@@ -645,7 +671,7 @@ $('btn_side').onclick = ()=>{ $('side').classList.toggle('hide'); if(S.cur<0) se
  'f_ai_age','f_ai_sex','f_ai_pose','f_ai_habitat','f_ai_quality',
  'f_ai_resident','f_ai_protect','f_ai_rarity','f_ai_light','f_ai_comp','f_ai_env']
   .forEach(id=>$(id).addEventListener('change', ()=>{ if(id==='f_model') fillSpecies(); S.page=1; load(); }));
-['f_date_from','f_date_to','f_score_min','f_score_max','f_conf_min','f_conf_max',
+['f_date_from','f_date_to','f_final_min','f_final_max','f_score_min','f_score_max','f_conf_min','f_conf_max',
  'f_box_min','f_box_max','f_iso_min','f_iso_max','f_group','f_head_min','f_head_max',
  'f_arb_conf_min','f_arb_stab_min','f_aesthetic_min','f_bgclean_min']
   .forEach(id=>$(id).addEventListener('change', ()=>{ S.page=1; load(); }));
@@ -664,6 +690,10 @@ document.querySelectorAll('.chips button').forEach(b=>{
         $('f_date_from').value = isoDay(from);
         $('f_date_to').value = isoDay(to);
       }
+    }
+    if(d.final!==undefined){
+      if(d.final==='-1'){ $('f_final_min').value=''; $('f_final_max').value=''; }
+      else $('f_final_min').value = d.final;
     }
     if(d.score!==undefined){
       if(d.score==='-1'){ $('f_score_min').value=''; $('f_score_max').value=''; }
@@ -722,7 +752,7 @@ $('btn_reset').onclick = ()=>{
     else if(id==='f_status') e.value='bird';
     else if(id==='f_online') e.value='1';
     else if(id==='f_size') e.value='60';
-    else if(id==='f_order') e.value='score';
+    else if(id==='f_order') e.value='final';
     else e.selectedIndex = 0;
   });
   S.size = 60; S.page = 1; fillSpecies(); load();
@@ -879,7 +909,7 @@ function renderAlbum(){
       '<div class="info"><div class="nm">'+esc(x.species)+'</div>'+
       '<div class="st">'+x.n+' 张 · '+x.g+' 组'+
         (x.aes?' · 美学'+Math.round(x.aes):'')+'</div>'+
-      '<div class="st">最高分 '+(x.best!=null?Math.round(x.best):'—')+
+      '<div class="st">最高分 '+(x.best_final!=null?Math.round(x.best_final):(x.best!=null?Math.round(x.best):'—'))+
         ' · 置信 '+(x.ap!=null?Math.round(x.ap*100)+'%':'—')+'</div></div></div>';
   }).join('');
 }
@@ -942,7 +972,8 @@ async function openReport(){
   h += rbox('环境', d.env);
   h += rbox('羽色类别', d.plumage_cat);
   h += rbox('动作（飞版）', d.action);
-  h += rbox('综合分分布', d.score_hist);
+  h += rbox('综合分 v2 分布（细项后置）', d.final_score_hist || d.score_hist);
+  h += rbox('旧技术分 v1 分布', d.score_hist);
   h += rbox('美学分分布', d.aesthetic_hist);
   h += '</div>';
   $('reportBody').innerHTML = h;

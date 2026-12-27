@@ -17,7 +17,7 @@ birddb.py —— 鸟片数据库（单文件 SQLite）
     scan     扫描文件入库（秒级，只写 path/size/mtime）
     process  抽预览 → YOLO 检测 → 质量指标（耗 CPU，可中断续跑）
     group    按拍摄时间重新连拍分组
-    score    重算综合评分
+    score    重算旧技术分 v1（只看早期质量字段；真正的后置综合分见 final_score.py）
 """
 import os
 import sys
@@ -115,7 +115,11 @@ CREATE TABLE IF NOT EXISTS photos (
     under       REAL,
     -- 结果
     group_id    INTEGER,
-    score       REAL,
+    score       REAL,                     -- 旧技术分 v1（L2：对焦/占比/检测置信/曝光）
+    score_final REAL,                     -- 后置综合分 v2（L7：全部细项完成后；final_score.py）
+    score_parts TEXT,                     -- v2 拆解 JSON：6 维分数/权重/输入
+    score_final_ver TEXT,                 -- 评分版本（late-fusion-v1）
+    score_final_at TEXT,                  -- 重算时间
     err         TEXT,
     online      INTEGER DEFAULT 1,   -- 1 源文件在 / 0 已失效（换卡、删除、搬移）
     last_seen   TEXT,
@@ -325,6 +329,11 @@ MIGRATE_COLS = {
     "file_type": "TEXT",         # 文件类型：raw/jpg/video/sidecar/other
     "hash_at": "TEXT",           # 哈希计算时间
     "exif_fixed_at": "TEXT",     # 补 EXIF 时间
+    # v12 · 后置综合评分 v2（v3.8.0；全部细项后才算，旧 score 保留）
+    "score_final": "REAL",
+    "score_parts": "TEXT",
+    "score_final_ver": "TEXT",
+    "score_final_at": "TEXT",
 }
 def connect(db):
     con = sqlite3.connect(db, timeout=60)
@@ -342,6 +351,8 @@ def connect(db):
             if added:
                 con.commit()
                 print("[schema] 补列: %s" % ", ".join(added))
+            # v12：综合分 v2 排序索引（列已在上面迁移补齐）
+            con.execute("CREATE INDEX IF NOT EXISTS idx_photos_score_final ON photos(score_final)")
         # 外部工具测量表（老库也能自动建）
         con.executescript("""
         CREATE TABLE IF NOT EXISTS tool_runs (
@@ -1066,7 +1077,8 @@ def cmd_score(args):
     con.executemany("UPDATE photos SET score=? WHERE id=?", upd)
     con.commit()
     s = np.array([u[0] for u in upd])
-    print("评分完成 %d 张：最高 %.1f，中位 %.1f，最低 %.1f" % (len(upd), s.max(), np.median(s), s.min()))
+    print("旧技术分 v1 完成 %d 张：最高 %.1f，中位 %.1f，最低 %.1f" % (len(upd), s.max(), np.median(s), s.min()))
+    print("  ↑ 只含对焦/占比/检测置信/曝光；完整综合分请跑 python final_score.py（写 score_final）")
     con.close()
 
 

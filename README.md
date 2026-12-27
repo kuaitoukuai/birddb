@@ -6,7 +6,8 @@
 > **📊 项目总结：[`项目总结_20261215.md`](项目总结_20261215.md)**（现状 / 技术决策 / 踩过的坑 / 后续方向）
 > **🔖 版本管理：[`版本管理.md`](版本管理.md)**（发版 6 步流程 / release.py 8 项校验 / git 规范 / 备份回滚）
 > **📷 后期处理：[`后期处理调研_20261215.md`](后期处理调研_20261215.md)**（调研；v3.7.0 已落地 `photo_enhance.py`）
-> **🚀 本轮迭代：[`增强与加速_20261227.md`](增强与加速_20261227.md)**（v3.6.0 → v3.7.0：保真后期、Real-ESRGAN 4x、纯 Rust 读库、API 提速、基准与备选方案）
+> **🚀 增强与加速：[`增强与加速_20261227.md`](增强与加速_20261227.md)**（v3.6.0 → v3.7.0：保真后期、Real-ESRGAN 4x、纯 Rust 读库、API 提速、基准与备选方案）
+> **🧮 综合评分后置：[`综合评分后置_20261227.md`](综合评分后置_20261227.md)**（v3.8.0：旧 `score` 只是 L2 早期技术分；新 `score_final` 在鸟眼/姿态/美学/TOPIQ 等全部细项后计算，六维透明拆解）
 
 把「选鸟片」从一次性脚本变成**可累积的资产**：每张照片只分析一次，之后所有筛选、导出、统计都走数据库。
 
@@ -19,10 +20,11 @@
 - 人工决策（入选/剔除/物种）写进库，导出可 1:1 还原
 - **v3.7.0 新增非破坏性后期成片**：保真提亮/高 ISO 降噪/温和锐化 + 可选 Real-ESRGAN 4x；成片登记在 `enhancements` 表，不覆盖原件，不改识别或评分
 - **v3.7.0 新增纯 Rust 只读核心 `birddb-rs 0.2.0`**：不启动 Python，直接读 Windows 自带的 `winsqlite3.dll`；看板的元数据/报表/统计/物种/时间表冷查询提速 4–7 倍，热缓存约 1 ms（Flask test client 内；真实 HTTP 约 3–27 ms）
+- **v3.8.0 综合评分后置**：旧 `score` 是 L2 早期技术分（只含对焦/占比/检测置信/曝光）；真正的综合分 `score_final` 在鸟眼/姿态/美学/光线/构图/TOPIQ/物种可信度等全部完成后计算（六维权重透明可调）；看板默认按 v2 排序/筛选/展示拆解，旧分原值保留
 
 ---
 
-## 常用命令速查（v3.7.0）
+## 常用命令速查（v3.8.0）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -40,6 +42,11 @@ PYTHONIOENCODING=utf-8 "$PY" timeline.py --html      # 时间线图表
 PYTHONIOENCODING=utf-8 "$PY" species_calendar.py build --out-dir "../望远镜2026.12.10"  # 物种×日期时间表（CSV/XLSX/HTML）
 PYTHONIOENCODING=utf-8 "$PY" species_calendar.py summary  # 终端看两张时间表摘要
 PYTHONIOENCODING=utf-8 "$PY" protect_check.py --csv  # 保护物种清单
+
+# —— 综合评分 v2（v3.8.0；全部细项完成后才跑，旧 score 保留）——
+PYTHONIOENCODING=utf-8 "$PY" final_score.py                  # 重算全库 score_final（幂等）
+PYTHONIOENCODING=utf-8 "$PY" final_score.py --dry-run --report   # 只看分布和 Top20
+PYTHONIOENCODING=utf-8 "$PY" final_score.py --id 17879       # 看一张的六维拆解
 
 # —— 后期增强（v3.7.0，成片写到 enhanced/，原件不动）——
 PYTHONIOENCODING=utf-8 "$PY" photo_enhance.py run --id 17879              # 自然保真后期（裁切）
@@ -64,7 +71,7 @@ PYTHONIOENCODING=utf-8 "$PY" group_audit.py --report # 分组质量审计
 
 # —— 质量与验收 ——
 PYTHONIOENCODING=utf-8 "$PY" release.py check        # 8 项一致性校验
-PYTHONIOENCODING=utf-8 "$PY" -m pytest tests/ -q     # 20 项冒烟测试
+PYTHONIOENCODING=utf-8 "$PY" -m pytest tests/ -q     # 31 项冒烟/单元测试
 PYTHONIOENCODING=utf-8 "$PY" birdbench.py status     # 真值基准进度
 ```
 
@@ -95,7 +102,8 @@ db_optimize.py       索引与生成列
 dedupe.py            相似帧聚类
 birdbench.py         真值基准
 
-pipeline.py          一键流水线（12 步）
+pipeline.py          一键流水线（14 步：L7 末步 final_score 后置综合评分）
+final_score.py       后置综合评分 v2：late-fusion-v1 六维透明拆解（v3.8.0）
 photo_enhance.py     非破坏性后期：保真调色/降噪/锐化 + 可选 Real-ESRGAN 4x（v3.7.0）
 rust-birddb/         纯 Rust 只读 CLI 0.2.0：status / species / csv / top（v3.7.0）
 release.py           版本管理（8 项校验）
@@ -720,7 +728,7 @@ PYTHONIOENCODING=utf-8 "$PY" make_tool_report.py
 
 ## 版本管理
 
-**当前版本：`v3.7.0`（2026-12-27）· 数据库 schema：`v11`**
+**当前版本：`v3.8.0`（2026-12-27）· 数据库 schema：`v12`**
 
 ```bash
 PYTHONIOENCODING=utf-8 "$PY" birddb.py version
@@ -733,7 +741,7 @@ PYTHONIOENCODING=utf-8 "$PY" release.py check
 - 版本号定义在 `_version.py`，改版本只改这一个文件，其他脚本 import
 - 主版本＝形态变化（脚本→数据库 v1.0.0）；次版本＝新能力链；修订号＝小修/统计/文档
 - 数据库 schema 版本独立（`PRAGMA user_version`），与项目版本解耦；`connect()` 自动补列建表并写版本号
-- 当前仓库是 git（分支 master，tag 到 v3.6.0 为历史基线）；新版本 v3.7.0 交付时由发版流程打 tag
+- 当前仓库是 git（分支 master，tag 到 v3.8.0）；历史基线 v3.6.0 / v3.7.0 均可检出
 
 **近期版本**（完整历史见 [`CHANGELOG.md`](CHANGELOG.md)）：
 
@@ -747,6 +755,7 @@ PYTHONIOENCODING=utf-8 "$PY" release.py check
 | v3.5.0 | 12-16 | 按 EXIF 拍摄日期重排 + 清 50.79 GB 重复 |
 | v3.6.0 | 12-25 | 12-24 新批次 + 漏检救回 67 张 + 物种拍摄时间表 |
 | **v3.7.0** | **12-27** | **非破坏性保真后期 + Real-ESRGAN 4x（直接 PyTorch 权重）；纯 Rust `birddb-rs 0.2.0` 原生读 SQLite；看板聚合缓存，API 冷查询快 4–7 倍；schema v11 补记 v10 + `enhancements` 表** |
+| **v3.8.0** | **12-27** | **综合评分后置：旧 `score` 保留为 L2 早期技术分；新增 `score_final` 六维透明拆解（清晰 25 / 鸟眼姿态 15 / 美学 25 / 技术曝光 10 / 主体 10 / 物种可信 15），全部 9,106 张有鸟重算；流水线加 `aesthetic_norm`+`final_score`；看板默认 v2 排序/筛选/拆解，schema v12** |
 
 **发版**：改 `_version.py` → 升 `SCHEMA_VERSION`（若动表）→ 更新 `CHANGELOG.md` / `README.md` → `pytest` + `release.py check` → commit + `release.py tag`。
 

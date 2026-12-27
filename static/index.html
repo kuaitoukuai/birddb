@@ -41,7 +41,16 @@
         </div>
       </div>
 
-      <div class="grp"><label>综合分</label>
+      <div class="grp"><label>综合分 v2（后置）</label>
+        <div class="row"><input type="number" id="f_final_min" placeholder="最低" min="0" max="100">
+          <span class="sep">→</span><input type="number" id="f_final_max" placeholder="最高" min="0" max="100"></div>
+        <div class="chips">
+          <button data-final="80">≥80</button><button data-final="70">≥70</button>
+          <button data-final="-1">清空</button>
+        </div>
+      </div>
+
+      <div class="grp"><label>旧技术分 v1（仅 L2 早期）</label>
         <div class="row"><input type="number" id="f_score_min" placeholder="最低" min="0" max="100">
           <span class="sep">→</span><input type="number" id="f_score_max" placeholder="最高" min="0" max="100"></div>
         <div class="chips">
@@ -358,7 +367,8 @@
         <button data-theme="gray" title="中性灰背景，减少明暗干扰判断">◐ 灰</button>
       </div>
       <select id="f_order">
-        <option value="score">按分数 ↓</option>
+        <option value="final" selected>按综合分 v2 ↓（细项后置）</option>
+        <option value="score">按旧技术分 v1 ↓（仅 L2）</option>
         <option value="time">按时间 ↓</option>
         <option value="time_asc">按时间 ↑</option>
         <option value="group">按组号</option>

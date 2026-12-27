@@ -4,20 +4,21 @@
 版本号规则见 CHANGELOG.md 第一节。
 """
 PROJECT = "鸟片库 · 拍鸟照片整理流水线"
-VERSION = "3.7.0"
+VERSION = "3.8.0"
 RELEASE_DATE = "2026-12-27"
-SCHEMA_VERSION = 11         # v3.7.0：修正 v3.4.0 漏记的 v10 + enhancements 成片表（v11）
+SCHEMA_VERSION = 12         # v3.8.0：后置综合评分 score_final / score_parts 等 4 列
 STATUS = "stable"
 
 # 组件版本（各脚本独立演进时在这里登记）
 COMPONENTS = {
     # ---- 核心 ----
-    "birddb.py": "2.4.0",          # schema v11：enhancements 成片表 + 版本记录修正（v3.7.0）
-    "viewer.py": "3.2.0",          # 聚合查询提速 + /api/enhance 与成片展示（v3.7.0）
+    "birddb.py": "2.5.0",          # schema v12：score_final/score_parts 迁移列 + 索引（v3.8.0）
+    "viewer.py": "3.3.0",          # 默认综合分 v2 + 分数拆解 + 旧技术分对照（v3.8.0）
     "photo_enhance.py": "1.0.0",   # 新增：保真后期 + Real-ESRGAN 可选 4x 超分 + 成片登记
+    "final_score.py": "1.0.0",     # 新增：全部细项完成后的后置综合评分 v2（late-fusion-v1）
     "species_calendar.py": "1.0.0", # 新增：物种×日期时间表 + SQL 视图 + CSV/XLSX/HTML 导出
     "release.py": "1.1.0",         # 组件版本漂移检查
-    "pipeline.py": "1.2.0",        # 完成判据修正 + retry-failed + failures
+    "pipeline.py": "1.3.0",         # 完成判据修正 + retry-failed + failures + 后置评分（v3.8.0）
     # ---- AI 判断 ----
     "ai_common.py": "1.0.0",       # 新增：重试/退避/解码缓存/失败记账
     "ai_arbitrate.py": "2.0.0",    # B1 修复：ok 判定 + 截断识别
@@ -77,6 +78,7 @@ SCHEMA_HISTORY = {
     9: "2026-12-14 AI 生态属性 + 摄影美学：ai_resident/protect/rarity/aesthetic/comp/light/env 等 11 列",
     10: "2026-12-15 内容哈希 + 感知哈希 + 缺失 EXIF：sha256/md5/phash/aperture/file_type/hash_at/exif_fixed_at（v3.4.0 已加列，但当时误把 SCHEMA_VERSION 留在 9；v3.7.0 补记）",
     11: "2026-12-27 非破坏性后期成片表 enhancements（photo_enhance.py v3.7.0；独立于 photos，不覆盖原件与识别评分）",
+    12: "2026-12-27 后置综合评分 v2：photos.score_final / score_parts / score_final_ver / score_final_at（final_score.py v3.8.0；旧 score 保留为早期技术分）",
 }
 
 

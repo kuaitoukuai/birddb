@@ -1,11 +1,70 @@
 # 鸟片库 · 拍鸟照片整理流水线 —— 变更日志
 
-> 版本 v3.7.0 · 发布日期 2026-12-27 · 文档版本 v2.7
+> 版本 v3.8.0 · 发布日期 2026-12-27 · 文档版本 v2.8
 > 单一真相源：`_version.py`。改版本号只改那一个文件，本文同步更新。
 
 ---
 
 # 第一层 · 摘要（给人读）
+
+## v3.8.0 变更（2026-12-27）—— 综合评分后置（late-fusion-v1）+ 看板默认用真综合分
+
+### 一句话
+
+查清旧 `score` 是 **L2 早期技术分**：只含对焦/主体大小/检测置信/曝光，鸟眼/姿态/美学等细项根本没进入公式（上一批虽在 AI 后重跑，分毫未变）。本版新增 **`final_score.py`**，在全部细项完成后计算六维 **`score_final`**，旧 `score` 原值完整保留；看板默认改按 v2 排序、筛选并展示拆解，`pipeline` 增加 `aesthetic_norm` → `final_score` 后置步骤，schema v12。
+
+### 一、审计证据
+
+- 旧 `pipeline.py` 中 `score` 在 L2，早于 L3 物种、L4 鸟眼/姿态、L5 AI 裁决、L6 AI 七维/美学。
+- `birddb.py cmd_score` 只用 `q_focus`（50%）、`box_long`（25%）、`conf`（15%）、`over/under`（10%）；`q_head/ai_quality/ai_aesthetic/ai_eye_contact/ai_pose/topiq/...` 一个都没用。
+- 12-25 实跑日志：`score_1225.log` 10:59（98.2/51.9/2.1）；细项跑完后的 `score_after_ai_1225.log` 11:08 仍是一字不差 **98.2/51.9/2.1**；rescue 后 `score_rescue.log` 11:54 为 98.2/51.9/2.2。结论：**最后重跑过，但公式没变，算不上真正的综合分。**
+- 完整报告：[`综合评分后置_20261227.md`](综合评分后置_20261227.md)
+
+### 二、late-fusion-v1（`final_score.py` 1.0.0）
+
+| 维度 | 权重 | 主要输入 |
+|---|---:|---|
+| 清晰与细节 | 25% | q_focus 百分位 30 + q_head 百分位 35 + AI 可辨识度 35（优100/良80/中55/差25） |
+| 鸟眼与姿态 | 15% | 主眼可见度 40 + AI 视线 35（看镜头100/侧视85/俯视55/背对25）+ AI 姿态 25 |
+| 美学·构图·环境 | 25% | ai_aesthetic 25 + ai_aes_norm 30 + ai_aes_in_group 15 + bg_clean 10 + 光线 10 + 构图 10 |
+| 客观画质与曝光 | 10% | TOPIQ 全库百分位 50 + 曝光安全分 50（100−8×over−4×under） |
+| 主体占比 | 10% | box_long 300–2400px 对数映射（与旧 size_score 同） |
+| 物种鉴定可信度 | 15% | 有效物种：100×species_ai2_p×(0.7+0.3×stab，缺失按 0.85)；无法判断 = 0 |
+
+- 所有细项完整覆盖的 **9,106 张**在线有鸟全部重算，0 跳过。分布：min 19.9 / P10 40.3 / 中位 66.7 / 均值 63.1 / P90 79.1 / max 91.4 / std 14.9。
+- 新 v2 与旧 v1 相关仅 **0.545**，与 ai_aes_norm 0.789、与 q_head 0.542——确实加入了新信息，不是旧分换皮。
+- 例：#17879 旧 98.2→新 86.3（q_head 287.6 只有全库 38.8 百分位，清晰维度 78.2 拉低；旧分靠大框+高 q_focus）；#15470 红嘴蓝鹊 89.2→91.4 升到第一（清晰 93.2/眼姿 92.1/美学 82.4/技术 95.0/主体 99.2/物种 95.0）；#20340 翠鸟旧 93.4→新 79.1（背部/光线使 AI 美学原始分只有 43，新分不再忽略姿态美学）。
+- **权重的诚实说明**：这是透明、可改、可复算的初始设定，不是客观真值。`ai_quality/ai_aesthetic/ai_light` 等为 AI 主观标签，有其偏差；建议下一步拿 20–30 张人工盲评排序校准权重，人工 `labels` 仍是最终决策。
+- 存储：新增 `photos.score_final / score_parts / score_final_ver / score_final_at`；`score_parts` 记录六维、权重、全部输入与缺失项；`--dry-run` 不写库，`--id 17879` 解释拆解，`--report --top N` 看分布/TopN；幂等且有索引 `idx_photos_score_final`。
+- 旧 `score` **逐行对比备份 0 条变化**；`birddb.py cmd_score` 提示文案改为「旧技术分 v1」。
+
+### 三、流水线/看板/导出接入
+
+- `pipeline.py` 1.3.0：新增 `aesthetic_norm`（L6，AI 美学后）与 `final_score`（L7，最后），已完成判据为全部细项存在且 `score_final IS NULL` 计数；当前 `pipeline status` 剩 0 项。
+- `viewer.py` 3.3.0 + `static/app.js` / `index.html`：
+  - 默认排序改为 `score_final DESC`（旧 `score` 仅作次级回退）；排序下拉明确分成「综合分 v2（后置）」与「旧技术分 v1（仅 L2）」；卡片默认显示 v2 徽章。
+  - 左栏拆成「综合分 v2（后置）」与「旧技术分 v1」两组筛选：API `final_min/final_max` 走 `score_final`，原 `score_min/max` 保留旧口径；`final=85` 当前为 137 张。
+  - 详情同时列新旧分、计算时间与版本；新增六维条状拆解（分数×权重），字段 `/api/detail` 直接带 `score_parts`。
+  - `/api/species` 封面优先 v2（并返回 `best_final`）；`/api/report` 新增 `final_score_hist`（旧 `score_hist` 保留），报表页新增 v2 分布；`/api/export` 新增「后置综合分v2」列（旧「综合分」列改名并保留原位）。
+  - 旧 API 字段/筛选全部兼容；`export_best.py`、作品集等专门脚本**有意暂不切**：先让人工盲评验证 v2 权重，再决定是否替换历史导出规则。
+- `birddb.py` 2.5.0：schema v12，`SCHEMA` 与 `MIGRATE_COLS` 加 4 列，`connect()` 创建 `idx_photos_score_final`；迁移前备份 `ops_score_1227/鸟片库_before_v380.db`。
+
+### 四、验证
+
+- `pytest tests/ -q`：**31 passed**（原 26 + `tests/test_final_score.py` 5 项：平均名次百分位、六维手算 93.0、未知物种 0 信任与自洽缺失默认、缺失跳过、真实库覆盖）。
+- `PRAGMA integrity_check=ok`、`user_version=12`、score_final 9106/9106、score_parts 全部可 JSON 解析；备份对比旧 score 0 差异。
+- 真实 API：默认 `/api/list` 首条 #15470（91.4）；`order=score` 首条 #17879（旧 98.2、v2 86.3）；`final_min=85` 137 张；`/api/detail/17879` 含 `late-fusion-v1` 拆解；`/api/report` 含 `final_score_hist`；导出 CSV 含新旧两列。
+- Playwright 无头 Chrome：默认首卡 15470/91、切旧排序首卡 17879/86、打开 15470 详情六维拆解齐全、`final_min=85` 得 137 张、0 console/page error；截图 `ops_score_1227/ui_v380_*.png`。
+- 交付/报告：`综合评分后置_20261227.md`（副本在 `ops_score_1227`）；迁移备份、UI 测试脚本同目录。
+
+### 五、下一批已确认路线（尚未实施，详见报告第六节）
+
+1. **P1 ONNX Runtime / OpenVINO**：替换 YOLO/BirdTrace/TOPIQ 前先单模型导出+精度对拍；估计推理 1.3–3×（须实测）。
+2. **P2 Rust 接 `group` / `score`**：先固定 9106 张分组做黄金回归；目标 group 3.8s→0.4–0.8s。
+3. **P3 RawTherapee / darktable 真 RAW**：拿 10–20 张暗片/高光片做 8-bit 预览 vs RAW 盲评再决定自动化。
+4. **P4 x4plus 仅精选/GPU、SPAN/SwinIR 对照**：默认仍 x4v3；打印展陈才用重型 SR，仍不作鉴定依据。
+
+---
 
 ## v3.7.0 变更（2026-12-27）—— 非破坏性后期增强 + 纯 Rust 核心 + 看板提速
 
@@ -1273,6 +1332,7 @@ BirdTrace×2 + 373 融合    78.2%   +30.1  ★ 现在默认
 
 | 版本 | 日期 | 阶段 | 核心变化 | 当时的关键数字 |
 |---|---|---|---|---|
+| **v3.8.0** | 12-27 | **评分后置** | 旧 score 只是 L2 技术分；新增 final_score.py 六维后置综合分 score_final（旧分保留）；看板默认 v2 排序/筛选/拆解；pipeline 加 aesthetic_norm+final_score；schema v12 | 9106 张全算；中位 66.7；v2↔旧分 r=0.545；31 tests；UI E2E 通过 |
 | **v3.7.0** | 12-27 | **增强与加速** | 保真后期 + Real-ESRGAN 4x（成片表 v11、网页切换看原图/增强）；纯 Rust 原生 winsqlite3 CLI 2.0；看板聚合/缓存提速 4–7×；补记 v3.4 遗漏的 schema v10 | 8 成片/6 原片（2 张 SR）；API 冷 2.83→0.46 s、热 ~1 ms；Rust status 2.07×；26 tests |
 | v0.1.0 | 12-08 上午 | 甄选 v1 | 首次跑通 CR2 抽帧 + YOLO + 相位堆栈 | 1544 文件 / 71 组 / 交付 96+42 |
 | v0.2.0 | 12-08 晚 | 甄选 v2 | **堆栈流程重做**：RAW 全解码 + ECC + 自适应锐化 | 41 真鸟组 / 误检 13 / 交付 92+50 |
@@ -1316,9 +1376,10 @@ v8  12-14 AI 七维 + birder
 v9  12-14 AI 生态属性 + 摄影美学
 v10 12-15 sha256/md5/phash/aperture/file_type/hash_at/exif_fixed_at（v3.4.0 实际已加列，误把版本留 9；v3.7.0 补记）
 v11 12-27 enhancements 非破坏性后期成片表（v3.7.0）
+v12 12-27 后置综合评分 v2：score_final / score_parts / score_final_ver / score_final_at + 索引（v3.8.0）
 ```
 
-当前实际 `PRAGMA user_version = 11`，与 `_version.py`、`release.py check` 一致。
+当前实际 `PRAGMA user_version = 12`，与 `_version.py`、`release.py check` 一致。
 
 ## 怎么查版本
 
