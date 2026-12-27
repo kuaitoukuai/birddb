@@ -1,11 +1,83 @@
 # 鸟片库 · 拍鸟照片整理流水线 —— 变更日志
 
-> 版本 v3.6.0 · 发布日期 2026-12-25 · 文档版本 v2.6
+> 版本 v3.7.0 · 发布日期 2026-12-27 · 文档版本 v2.7
 > 单一真相源：`_version.py`。改版本号只改那一个文件，本文同步更新。
 
 ---
 
 # 第一层 · 摘要（给人读）
+
+## v3.7.0 变更（2026-12-27）—— 非破坏性后期增强 + 纯 Rust 核心 + 看板提速
+
+### 一句话
+
+在不动原件、不改识别/评分的前提下，新增**保真自动后期**（提亮暗部、压高 ISO 亮度噪声、温和局部对比与锐化，保护高光）和**可选 Real-ESRGAN 4x 超分**，成片登记进 `enhancements` 表并在查看器详情页里原图/成片来回切换；同时把 `birddb-rs` 从「Rust 外壳调 Python」改为**纯 Rust 直读 Windows SQLite**，并重写查看器 5 个慢接口的聚合与缓存。顺带修正 v3.4.0 已加 schema v10 列却把 `SCHEMA_VERSION` 留在 9 的历史账目。
+
+### 一、版本与 schema 校准
+
+- 起始基线：`v3.6.0`（2026-12-25，git `c2c933b`，tag 已打），schema 实际 `user_version=9`。
+- 发现：v3.4.0 的 CHANGELOG 已写 schema v10（sha256/md5/phash/aperture 等列），库里也确实有这些列，但 `_version.py` 仍是 9，`release.py check` 也一直「通过」。这是**账实不符而非缺列**。
+- v3.7.0：`SCHEMA_VERSION=11`，`SCHEMA_HISTORY` 补记 10、11；迁移前备份见交付目录 `鸟片库_before_v370.db`。迁移执行后 `PRAGMA integrity_check=ok`、库内 `user_version=11`。
+- 新表 `enhancements`（外键 `photo_id`，只增不改 `photos`）：引擎版本、模式、profile、kind、pad、SR 模型/倍率、源 SHA-256、源/成片路径、原/成片宽高、字节数、参数 JSON、前后客观指标 JSON、耗时、创建者/时间；`cache_key` 唯一。
+
+### 二、保真后期（`photo_enhance.py` 1.0.0）
+
+- 读 RAW 内嵌预览或位图；`kind=crop` 按检测框外扩，默认 `pad=0.15`，`full` 为全幅；不写回 `photos` 的 AI/评分。
+- **L 通道亮度 NLM 降噪**：仅 ISO≥3200 自动启用（ISO 8000→h≈5.0，8000 以上封顶），低噪片不碰；detail 档降噪略减、锐化更强。
+- **自动曝光**：Lab 的 L 中位亮度做 gamma，仅提亮暗片；p50≥目标或 p90/p98 已高时不再往上推，p50>205 时最多轻压 1.10；不做灰世界白平衡以免绿背景/彩羽偏色。
+- **低强度局部对比（CLAHE 与 L 混合）+ 阈值 USM**：`natural` 混合 24% / 锐化 0.38；`detail` 38% / 0.55，避免 HDR 味与白边。
+- 同参数重复调用命中 `cache_key` 缓存，不重复登记；`--force` 可重生。JPEG 95，成片在 `enhanced/<id>/`，不进 git。
+- 查看器：`POST /api/enhance`（仅 CPU 保真档，毫秒到数秒）、`/api/enhancements/<pid>`、`/enhanced/<eid>`；详情新增「后期成片」区、顶栏 `✨ 增强` 和 `看增强/看原图`。超分只走 CLI，避免网页请求长时间阻塞。
+
+### 三、Real-ESRGAN 4x（可选，两种模型都实测）
+
+- 直接按官方结构在 PyTorch 权重上推理（`weights_only=True`），**不装 basicsr/realesrgan 包**，规避旧版 torchvision 移除 `functional_tensor` 后导入失败；权重不入库到 git，`download-models` 下载后做 SHA-256 校验。
+- `x4v3` = 官方 `realesr-general-x4v3.pth`（SRVGGNetCompact，4.9 MB，CPU 友好）；`x4plus` = `RealESRGAN_x4plus.pth`（RRDBNet 23 blocks，67 MB，质量优先）。
+- 分块推理（tile + 上下文 pad），大图不会一次性爆内存；`--sr-max-input` 默认 768 防止误把 6MP 全图直接喂 CPU。
+- 实测（本机 CPU-only，6 线程）：
+  - `x4v3`：320×320 单块约 0.8 s；真实鸟片 820×606 成片（先保真后期再 4x→3280×2424）整条 **7.6 s**；759×304→3036×1216 整条 **5.1 s**。
+  - `x4plus`：128×128 小块推理单独约 **2.15 s**，加载权重约 2.5 s；速度约慢一个数量级，适合极少数精选片，不适合批量。
+- 真鸟样本结果（记录 #6/#7 photo=21276，池鹭）：保真档 0.46 s，SR 后 3280×2424；**超分只建议展示/打印**。对 #15597（ISO 12800、原框 583px、运动/高噪偏糊）的 x4v3 结果出现明显涂抹/重新想象，视觉上好看但不能当鉴定证据；高难片请保留 `natural` 成片或原裁切。
+- 局限与许可：Real-ESRGAN 代码 BSD-3；权重未单独声明许可且部分上游权重有非商用/AGPL 提示（SwinIR/HAT/SUPIR 等各有差异），商用再分发前自行核实；超分不会增加真实信息。
+
+### 四、纯 Rust 只读分析核心 `birddb-rs 0.2.0`
+
+- 旧 0.1.0 问题：`sqlite()` 每次 `std::process::Command::new(python) -c ...`，只是外壳。本机无 Go、无 C 编译器（GNU Rust 工具链 + `rusqlite bundled` 要 C 编译器，不可行）。
+- 0.2.0：`src/sqlite.rs` 通过 `LoadLibraryW/GetProcAddress` 动态加载 Windows 自带 `winsqlite3.dll`（实测 SQLite 3.43.2），只读打开；手写最小 FFI（open_v2/prepare_v2/step/column_*/finalize），**零 Python、零新增 crate**。`src/lib.rs` 重写总览单次扫描、物种聚合、`top N` 每组内最高分去重；`main.rs` 支持 `status/species/csv/top/version` 与 `--json/--out`。
+- 同机基准（8 次中位数，v3.7.0 的 21,748 行/74 MB 数据库）：
+
+  | 命令 | 旧 0.1.0（Rust 调 Python） | 新 0.2.0（原生） | 提速 |
+  |---|---:|---:|---:|
+  | `status` | 271.9 ms | 131.5 ms | 2.07× |
+  | `species` | 223.1 ms | 102.1 ms | 2.19× |
+  | `csv` 同物种导出 | 223.9 ms | 102.9 ms | 2.18× |
+  | `top 60`（新能力） | — | 107.1 ms | — |
+
+- `species` 输出与旧版逐字节语义一致（去掉 BOM 的 55 行相同）；`version` 进程约 10.8 ms。
+- **不夸大**：这些是几十到一百毫秒级分析/CLI 的 2.2×；全流程耗时在 YOLO/多模型推理/在线视觉大模型，PyTorch 本来就是原生 C++/SIMD，换 Go/Rust 重写业务外壳不会让推理快 10 倍。全量重写 W1–W4 的 ROI 低，不建议当前做。
+
+### 五、查看器冷/热缓存与聚合（`viewer.py` 3.2.0）
+
+- `/api/meta`：原 25 次 GROUP BY（冷 2.83 s）→ 一次扫描内存 Counter（0.46 s）；`/api/report` 2.35 s→0.33 s；`/api/stats` 0.90 s→0.23 s；`/api/species` 用窗口函数去 N+1（冷 0.23 s，原 0.22 s 基本持平，不装快）；`/api/calendar` 冷仍 0.18 s。
+- 读缓存统一以 DB + DB-wal 的 `(mtime_ns,size)` 为签名，数据一改即失效；**不包含 -shm**（只读连接也会刷新其 mtime，会导致永不命中）。Flask test client 内热缓存实测：meta 1.16 ms、report 0.76 ms、species 0.72 ms、stats 0.72 ms；真实 HTTP 热请求约 meta 27 ms、report 3 ms、stats 26 ms、species 23 ms、calendar 14 ms（JSON/连接开销另计）。
+- 与 v3.6.0 基线 JSON 做语义比对：meta/report/species/stats/calendar 全部等价（仅忽略版本号、generated_at 与并列项顺序）。
+
+### 六、验证（全部在本机实际跑过）
+
+- `pytest tests/ -q`：**26 passed**（原 20 + 新增 6：保真提亮/高光保护/detail 强度/非破坏登记+缓存/裁切映射/可选 SR）。
+- `cargo test --offline`：3 passed（CSV 转义、定点格式、空值）；`cargo build --release --offline` 成功。
+- 真实 DB：`PRAGMA integrity_check=ok`、`user_version=11`；8 张成片（覆盖 6 张真实鸟片；其中 2 张 x4v3 超分），`photo_enhance.py stats` 可复核；原始 `photos` 行与 CR2 文件字节未变（SHA 校验）。
+- API 活服务：`POST /api/enhance` 缓存命中 200（不新增记录）、新生成 200；`GET /enhanced/8` JPEG 200。
+- Playwright 无头 Chrome 端到端：真实页面重置筛选→打开 #17879→详情出现成片→切增强（`/enhanced/1`）→切回原图→再点增强不重复登记→下一张成片→未增强照片按钮隐藏；**0 console/page error**。截图在交付目录 `ops_enhance_1227/ui_v370_detail_*.png`。
+- 交付目录：`E:\@@个人项目\望远镜2026.12.10\ops_enhance_1227\`（迁移前备份、API 基线、Rust CSV、UI 截图、基准报告和主报告）。
+
+### 七、本版交付文件
+
+- 新增：`photo_enhance.py`、`tests/test_enhance.py`、`rust-birddb/src/sqlite.rs`、`增强与加速_20261227.md`
+- 修改：`_version.py`（3.7.0/schema 11）、`birddb.py`（enhancements 表/连接建表）、`viewer.py`（聚合+缓存+增强 API/路由）、`static/app.js`、`static/index.html`、`rust-birddb/{Cargo.toml,Cargo.lock,src/lib.rs,src/main.rs,README.md}`、`README.md`、`CHANGELOG.md`、`后期处理调研_20261215.md`、`.gitignore`
+- 备份：`ops_enhance_1227/鸟片库_before_v370.db`；git 基线 `c2c933b` 可随时 `git diff`/回滚。
+
+---
 
 ## v3.6.0 变更（2026-12-25）—— 12-24 新批次入库 + 漏检救回 + 物种拍摄时间表
 
@@ -1201,6 +1273,7 @@ BirdTrace×2 + 373 融合    78.2%   +30.1  ★ 现在默认
 
 | 版本 | 日期 | 阶段 | 核心变化 | 当时的关键数字 |
 |---|---|---|---|---|
+| **v3.7.0** | 12-27 | **增强与加速** | 保真后期 + Real-ESRGAN 4x（成片表 v11、网页切换看原图/增强）；纯 Rust 原生 winsqlite3 CLI 2.0；看板聚合/缓存提速 4–7×；补记 v3.4 遗漏的 schema v10 | 8 成片/6 原片（2 张 SR）；API 冷 2.83→0.46 s、热 ~1 ms；Rust status 2.07×；26 tests |
 | v0.1.0 | 12-08 上午 | 甄选 v1 | 首次跑通 CR2 抽帧 + YOLO + 相位堆栈 | 1544 文件 / 71 组 / 交付 96+42 |
 | v0.2.0 | 12-08 晚 | 甄选 v2 | **堆栈流程重做**：RAW 全解码 + ECC + 自适应锐化 | 41 真鸟组 / 误检 13 / 交付 92+50 |
 | v0.3.0 | 12-10 | 全量精华 | I 盘 3097 张全量 → 156 张精华 | 121 组 / 7 物种 / 剔 14 误检组 |
@@ -1229,16 +1302,23 @@ BirdTrace×2 + 373 融合    78.2%   +30.1  ★ 现在默认
 | **v3.2.0** | 12-15 10:20 | **AI 判断 100% 补齐（Agent 视觉通道）** | API key 全失效下，用 Agent 直接看图补完 1174 张；新增 ai_agent_bridge.py（对照表拼接，效率 8-10 倍）；修 6 个问题（导入只更新3张/批号越界/判据漏认/无法判断归一/中文路径 cv2/保护级别残留） | 覆盖 87%→100% / pipeline 剩 0 项 |
 | **v3.1.0** | 12-15 10:00 | **发现并修复连拍分组缺陷（方案外）** | `group` 只按时间分组、不看空间位置 → 84/299 组混入不同鸟。新增 group_audit.py 按框中心空间聚类拆分：坏组 28%→18%，G149 跨度 52%→2%；新增 ai_agent_bridge.py 绕开失效 API key | 43 组拆成 60 组 / 可回滚 |
 
-## 数据库 schema 版本
+## 数据库 schema 版本（当前 v11）
 
 ```
-v1 12-10 初始五表：photos / detections / groups / labels / imports
-v2 12-11 online + last_seen（源文件会消失）
-v3 12-11 EXIF 扩展：shutter_s / ev / meter / wb / prog / body_sn
-v4 12-11 外部工具：q_eye / species_alt 等 5 列 + tool_runs / tool_measurements
+v1  12-10 初始五表：photos / detections / groups / labels / imports
+v2  12-11 online + last_seen
+v3  12-11 EXIF 扩展：shutter_s / ev / meter / wb / prog / body_sn
+v4  12-11 外部工具：q_eye / species_alt 等 5 列 + tool_runs / tool_measurements
+v5  12-14 BirdTrace/融合/姿态/鸟眼特征
+v6  12-14 AI 连拍组裁决：bird_arbitration + species_ai2* 11 列
+v7  12-14 识别知识库：bird_knowledge / _feat / _case
+v8  12-14 AI 七维 + birder
+v9  12-14 AI 生态属性 + 摄影美学
+v10 12-15 sha256/md5/phash/aperture/file_type/hash_at/exif_fixed_at（v3.4.0 实际已加列，误把版本留 9；v3.7.0 补记）
+v11 12-27 enhancements 非破坏性后期成片表（v3.7.0）
 ```
 
-当前数据库 `PRAGMA user_version = 4`，与代码期望一致。
+当前实际 `PRAGMA user_version = 11`，与 `_version.py`、`release.py check` 一致。
 
 ## 怎么查版本
 

@@ -1,47 +1,72 @@
-# birddb-rs
+# birddb-rs 0.2.0
 
-Rust 重构的鸟片库只读分析核心。当前 CLI 自身版本为 `0.1.0`；`status` 输出的 `project_version` 从鸟片库目录的 `_version.py` 动态读取。
+鸟片库的**纯 Rust 只读分析 CLI**。当前实现完全不再启动 Python：通过 Windows 自带的
+`C:\Windows\System32\winsqlite3.dll`（实测 SQLite 3.43.2）以只读方式直接读 `鸟片库.db`。
 
-## 当前状态
+> 为什么不是 rusqlite？本机是 `x86_64-pc-windows-gnu` 工具链且没有 gcc/cl/cc，`libsqlite3-sys`
+> 的 bundled 构建需要 C 编译器；本机也未安装 Go。因此采用 `LoadLibraryW` + `GetProcAddress`
+> 动态加载系统 SQLite 的方案，**不需要新增 crate、不需要联网下载 native 库**。
 
-- 选择 Rust 而非 Go：本机有 Rust 1.100.1 / cargo，Go 未安装。
-- 当前实现是**最小可运行核心**：
-  - `status`：只读读取 SQLite，输出项目版本（`_version.py`）、schema、照片/在线/有鸟/组/物种统计；
-  - `species`：输出每个物种的照片数、平均分、最高分、平均头部锐度（CSV 到 stdout）；
-  - `csv <path>`：导出上述物种统计 CSV（UTF-8 BOM，Excel 友好）。
-- 尚未迁移：YOLO/深度学习、RAW 解码、TopIQ、AI 美学、WorkBuddy UI 自动化。这些依赖 Python 生态和模型权重，保留在原 Python 项目中。
+## 能力
 
-## 构建
+| 命令 | 说明 |
+|---|---|
+| `status [--json]` | 总览：项目/schema 版本、照片/在线/有鸟/无鸟/组/有效物种/未知数 |
+| `species [--json]` | 有效物种统计（照片数、平均/最高分、平均头部锐度），默认 UTF-8 CSV 到 stdout |
+| `csv <out.csv>` | 物种统计写 UTF-8 BOM CSV |
+| `top [N] [--json] [--out out.csv]` | 高分候选：按综合分降序，同连拍组只留最高分一张，仅有效物种；默认 N=60 |
+| `version` | 打印 `birddb-rs 0.2.0` |
+
+“有效物种”口径：`online=1 AND status='bird'`，且 `species_ai2` 非 NULL、非空、非「无法判断」。
+数据库严格以 `SQLITE_OPEN_READONLY` 打开，不迁移/不写任何表；重复读取不会改变数据。
+
+## 构建与测试
 
 ```powershell
-$env:CARGO_TARGET_DIR='C:\Users\admin\birdrs-target'
-cargo build --manifest-path .\rust-birddb\Cargo.toml --offline
+# 仓库路径含中文时，建议把 target 放到 ASCII 路径（项目既有约定）
+$env:CARGO_TARGET_DIR = 'C:\Users\admin\birdrs-target'
+cargo test --offline --manifest-path .\rust-birddb\Cargo.toml
+cargo build --release --offline --manifest-path .\rust-birddb\Cargo.toml
+$exe = "$env:CARGO_TARGET_DIR\release\birddb-rs.exe"
 ```
 
-> 注意：项目路径含中文，Windows GNU 工具链下建议把 `CARGO_TARGET_DIR` 设到 ASCII 路径。
+依赖只有原本就在 `Cargo.lock` 的 `serde / serde_json / thiserror`；没有新增 crate。
 
 ## 运行
 
 ```powershell
-$exe = 'C:\Users\admin\birdrs-target\debug\birddb-rs.exe'
-$db  = 'C:\Users\admin\Desktop\望远镜2026.10.10\鸟片库\鸟片库.db'
-& $exe --help
+$db = '.\鸟片库.db'                 # 或设 BIRDDB_DB；省略时默认取本仓库上一级的 鸟片库.db
 & $exe $db status
+& $exe $db status --json
 & $exe $db species
-& $exe $db csv '.\species.csv'
+& $exe $db csv .\species.csv
+& $exe $db top 60 --out .\top60.csv
+& $exe version
 ```
 
-## 实现说明
+## 0.1.0 → 0.2.0 实机基准
 
-- 为兼容当前 Windows GNU 工具链且离线构建，本版不引入 `sqlx/libsqlite3-sys`；由 Rust CLI 调用 Python + `sqlite3` 做只读查询，Rust 负责参数、错误处理和 CSV 输出。
-- Python 解释器优先级：环境变量 `BIRDDB_PYTHON` > 当前默认 bundled Python 路径。换机器请设置 `BIRDDB_PYTHON`。
-- SQLite 连接使用 `pathlib.Path.as_uri() + "?mode=ro"`，避免路径中的 `#` 被当成 URI fragment，也避免拼 URI 覆盖 `mode=ro`。
-- `unknown` 口径：在线有鸟照片中 `species_ai2` 为 `NULL`、`''` 或 `'无法判断'` 都计入“未定种”；只统计有效物种名时这三者都不进入 `species`。
-- 这是**过渡架构**：后续可替换为纯 Rust SQLite 驱动（需补齐 Windows GNU 工具链或改用 MSVC target），CLI 接口保持不变。
-- 数据库只读，不修改鸟片库.db。
+Windows 本机，库 21,748 行/约 74 MB，8 次取中位数（CI 数字会随盘/缓存变化）：
 
-## 下一步
+| 命令 | 0.1.0（Rust 外壳调 Python） | 0.2.0（原生 winsqlite3） | 提升 |
+|---|---:|---:|---:|
+| `status` | 271.9 ms | 131.5 ms | 2.07× |
+| `species` | 223.1 ms | 102.1 ms | 2.19× |
+| `csv`（同物种导出） | 223.9 ms | 102.9 ms | 2.18× |
+| `top 60`（新增） | — | 107.1 ms | — |
+| `version` | — | 10.8 ms | — |
 
-1. 迁移镜头口径分组（T300/M500）与 TopIQ/q_head 分位数统计。
-2. 迁移高分候选筛选（score/q_head/TopIQ 排序 + 同组去重）。
-3. 增加导出 CSV 的校验（行数、BOM、中文编码）。
+`species` 与旧版输出逐行一致（含 UTF-8 BOM，55 行、1774 字节）。
+
+## 文件
+
+- `src/sqlite.rs`：最小 winsqlite3 FFI（连接、prepare、step、列读取、校验错误）；只有读取接口。
+- `src/lib.rs`：`BirdDb` 的 overview / species_rows / top_candidates / CSV 输出 + 3 个单测。
+- `src/main.rs`：命令解析、帮助与 JSON 输出。
+
+## 未迁移（有意保留 Python）
+
+YOLO 检测、BirdTrace/firefly373/CLIP、TOPIQ、AI 仲裁/美学、RAW 解码、查看器/标注、导出报告。
+这些依赖 PyTorch/OpenCV/网络 API，推理本身已是原生 C++/SIMD；换 Rust 外壳不会带来端到端数量级提速。
+下一步若继续 Rust，优先 `group`（重建连拍 9106 帧约 3.8 s）与 `score`（约 0.9 s），须先补回归测试；
+不要先重写模型推理或整个 Web 看板。

@@ -2,7 +2,8 @@
 const $ = id => document.getElementById(id);
 const S = {page:1, size:60, total:0, items:[], cur:-1, kind:'crop', scale:1, tx:0, ty:0,
            meta:null, fitScale:1, natW:0, natH:0, dragging:false, lastReq:0, t:null,
-           loadedMax:0, loading:false, theme:'dark'};
+           loadedMax:0, loading:false, theme:'dark',
+           enhList:[], enh:null, showingEnhanced:false, enhBusy:false};
 
 /* ---------------- 工具 ---------------- */
 const esc = s => (s==null?'':String(s)).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -136,6 +137,7 @@ function goPage(n){ const pages=Math.max(1,Math.ceil(S.total/S.size));
 /* ---------------- 大图 ---------------- */
 function imgUrl(maxpx){
   const x = S.items[S.cur]; if(!x) return '';
+  if(S.showingEnhanced && S.enh) return '/enhanced/'+S.enh.id+'?t='+(S.enh.id||0);
   const pad = S.kind==='crop' ? 0.35 : 0;
   return '/image/'+x.id+'?kind='+S.kind+'&pad='+pad+'&max='+(maxpx||0)+'&t='+(x.mtime||0);
 }
@@ -173,6 +175,7 @@ function loadBig(maxpx){
 
 /* 高清替换：低清先显示，放大后无缝换更高分辨率 */
 function upgradeIfNeeded(){
+  if(S.showingEnhanced) return;
   if(S.loadedMax >= 2400 || S.loading) return;
   const im = $('lbImg');
   if(!im.naturalWidth) return;
@@ -212,6 +215,8 @@ async function openLb(i){
   S.kind = 'crop'; $('btn_kind').textContent = '切全幅';
   S.scale = 1; S.tx = 0; S.ty = 0;
   S.loadedMax = 0; S.loading = false;
+  S.enhList = []; S.enh = null; S.showingEnhanced = false;
+  renderEnhancements({enhancements:[]});
   loadBig(2400);
   await loadDetail(x.id);
 }
@@ -221,7 +226,10 @@ async function loadDetail(pid){
   try { d = await (await fetch('/api/detail/'+pid)).json(); }
   catch(e){ return; }
   if(!d.ok){ $('lb_species').innerHTML='<h3>详情</h3><div style="color:var(--bad)">'+esc(d.msg||'读取失败')+'</div>'; return; }
-  renderSpecies(d); renderPhoto(d); renderDets(d); renderTools(d);
+  S.enhList = d.enhancements || [];
+  S.enh = S.enhList.length ? S.enhList[0] : null;
+  S.showingEnhanced = false;
+  renderSpecies(d); renderPhoto(d); renderDets(d); renderTools(d); renderEnhancements(d);
 }
 
 function spBox(title, name, p, top3, cls){
@@ -437,6 +445,87 @@ function renderTools(d){
   $('lb_tools').innerHTML = h;
 }
 
+function _parseJson(s){ try { return JSON.parse(s)||{}; } catch(e){ return {}; } }
+
+function updateEnhButtons(){
+  const b = $('btn_show_enh'); if(!b) return;
+  if(S.enh){ b.style.display=''; b.textContent = S.showingEnhanced ? '看原图' : '看增强'; }
+  else { b.style.display='none'; }
+  const e = $('btn_enhance'); if(e){ e.disabled = !!S.enhBusy; e.textContent = S.enhBusy ? '增强中…' : '✨ 增强'; }
+}
+
+function renderEnhancements(d){
+  const es = d.enhancements || [];
+  let h = '<h3>后期成片（非破坏性）</h3>';
+  if(!es.length){
+    h += '<div style="color:var(--fg4);font-size:12px;line-height:1.6">'+
+      '暂无增强成片。点击上方「✨ 增强」在本机自动提亮暗部、压高感噪声、温和锐化；'+
+      '成片另存为新文件，<b>原图和识别评分不变</b>。Real-ESRGAN 4x 超分用命令行生成。</div>';
+  } else {
+    h += '<div class="t3" style="color:var(--fg3);margin-bottom:4px">共 '+es.length+' 张成片；派生文件仅供展示/打印，'+
+      '不写回识别结果。点击切换查看。</div>';
+    for(const e of es.slice(0,8)){
+      const m = _parseJson(e.metrics_json), b = m.before || {}, a = m.after || {};
+      const isSel = S.enh && S.enh.id === e.id;
+      const mode = e.sr_model ? ('超分 '+esc(e.sr_model)+' ×'+e.sr_scale) : '保真后期';
+      let line = esc(e.width)+'×'+esc(e.height);
+      if(b.median!=null && a.median!=null) line += ' · 中位亮度 '+fmtN(b.median,0)+'→'+fmtN(a.median,0);
+      if(b.noise!=null && a.noise!=null) line += ' · 噪声 '+fmtN(b.noise,1)+'→'+fmtN(a.noise,1);
+      h += '<div class="spbox'+(isSel?' ens':'')+'" style="padding:5px 7px;margin:4px 0">'+
+        '<div class="t">#'+e.id+' · '+mode+' · '+esc(e.profile||'')+' / '+esc(e.kind)+'</div>'+
+        '<div class="t3">'+line+' · '+esc(e.elapsed_ms)+' ms · '+esc(e.created_at||'')+'</div>'+
+        '<div style="margin-top:3px;display:flex;gap:8px;align-items:center">'+
+          '<button style="padding:2px 8px;font-size:11px" onclick="selectEnhancement('+e.id+')">'+
+            (isSel ? '当前成片' : '看这张')+'</button>'+
+          '<a style="font-size:11px;color:var(--acc)" href="/enhanced/'+e.id+'?download=1" target="_blank">下载 JPG</a>'+
+          '<a style="font-size:11px;color:var(--fg3)" href="/enhanced/'+e.id+'" target="_blank">原尺寸打开 ↗</a>'+
+        '</div></div>';
+    }
+  }
+  $('lb_enhance').innerHTML = h;
+  updateEnhButtons();
+}
+
+function selectEnhancement(eid){
+  const e = (S.enhList||[]).find(x => x.id === eid); if(!e) return;
+  S.enh = e; S.showingEnhanced = true;
+  S.scale = 1; S.tx = 0; S.ty = 0; S.loadedMax = 2400;
+  renderEnhancements({enhancements:S.enhList});
+  loadBig(2400);
+}
+
+function toggleEnhanced(){
+  if(!S.enh){ toast('还没有增强成片，先点「✨ 增强」'); return; }
+  S.showingEnhanced = !S.showingEnhanced;
+  S.scale = 1; S.tx = 0; S.ty = 0; S.loadedMax = 2400;
+  renderEnhancements({enhancements:S.enhList});
+  loadBig(2400);
+}
+
+async function enhanceCurrent(){
+  if(S.cur < 0 || S.enhBusy) return;
+  const x = S.items[S.cur]; if(!x) return;
+  S.enhBusy = true; updateEnhButtons(); toast('正在本机增强，原图不会被改动…');
+  try {
+    const r = await fetch('/api/enhance', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({id:x.id, kind:S.kind, profile:'natural', pad:S.kind==='crop'?0.15:0})});
+    let d = {}; try { d = await r.json(); } catch(e){}
+    if(!r.ok || !d.ok) throw new Error(d.msg || ('HTTP '+r.status));
+    const rec = d.enhancement;
+    S.enhList = (S.enhList||[]).filter(e=>e.id !== rec.id);
+    S.enhList.unshift(rec);
+    S.enh = rec; S.showingEnhanced = true;
+    S.scale = 1; S.tx = 0; S.ty = 0; S.loadedMax = 2400;
+    renderEnhancements({enhancements:S.enhList});
+    loadBig(2400);
+    toast(rec.cached ? '已载入同参数的成片' : '增强完成 · 原图和识别评分未改动');
+  } catch(e) {
+    toast('增强失败：' + (e.message || e));
+  } finally {
+    S.enhBusy = false; updateEnhButtons();
+  }
+}
+
 function closeLb(){ $('lb').classList.remove('show'); S.cur=-1; }
 function step(d){
   const n = S.cur + d;
@@ -447,7 +536,9 @@ function toggleKind(){
   if(S.cur<0) return;
   S.kind = S.kind==='crop' ? 'full' : 'crop';
   $('btn_kind').textContent = S.kind==='crop' ? '切全幅' : '切裁切';
+  S.showingEnhanced = false;
   S.scale = 1; S.tx = 0; S.ty = 0; S.loadedMax = 0;
+  updateEnhButtons();
   loadBig(2400);
 }
 function zoom(dir){
@@ -542,6 +633,8 @@ $('lbPrev').onclick = ()=>step(-1);
 $('lbNext').onclick = ()=>step(1);
 $('btn_close').onclick = closeLb;
 $('btn_kind').onclick = toggleKind;
+$('btn_enhance').onclick = enhanceCurrent;
+$('btn_show_enh').onclick = toggleEnhanced;
 document.querySelectorAll('#lbZoom button').forEach(b=>b.onclick=()=>zoom(b.dataset.zoom));
 document.querySelectorAll('#lbSide .acts button').forEach(b=>b.onclick=()=>setVerdict(b.dataset.v));
 $('btn_side').onclick = ()=>{ $('side').classList.toggle('hide'); if(S.cur<0) setTimeout(fitImage,60); };

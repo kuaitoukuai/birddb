@@ -144,6 +144,37 @@ CREATE TABLE IF NOT EXISTS labels (
     at        TEXT
 );
 
+-- v11 · 非破坏性后期增强成片（原件与识别/评分字段永不被覆盖；见 photo_enhance.py）
+CREATE TABLE IF NOT EXISTS enhancements (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_id      INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    engine_version TEXT NOT NULL,
+    mode          TEXT NOT NULL,          -- finish | finish+sr | sr
+    profile       TEXT,                   -- natural | detail | none
+    kind          TEXT NOT NULL,          -- crop | full
+    pad           REAL,
+    sr_model      TEXT,
+    sr_scale      INTEGER DEFAULT 1,
+    sr_max_input  INTEGER,
+    sr_was_downscaled INTEGER DEFAULT 0,
+    src_sha256    TEXT,
+    src_path      TEXT,
+    width_before  INTEGER,
+    height_before INTEGER,
+    out_path      TEXT NOT NULL,
+    width         INTEGER NOT NULL,
+    height        INTEGER NOT NULL,
+    bytes         INTEGER NOT NULL,
+    cache_key     TEXT NOT NULL UNIQUE,
+    params_json   TEXT,
+    metrics_json  TEXT,
+    elapsed_ms    INTEGER,
+    created_by    TEXT DEFAULT 'cli',
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_enh_photo ON enhancements(photo_id, id DESC);
+CREATE INDEX IF NOT EXISTS ix_enh_created ON enhancements(created_at);
+
 -- 外部工具：一次运行 = 一行；每工具每照片 = tool_measurements 一行
 CREATE TABLE IF NOT EXISTS tool_runs (
     id        INTEGER PRIMARY KEY,
@@ -385,6 +416,10 @@ def connect(db):
         if _arb_added:
             con.commit()
             print("[schema] bird_arbitration 补列: %s" % ", ".join(_arb_added))
+        # v11 · 非破坏性增强成片表（v3.7.0）；老库此时已有 photos，可以安全建外键表
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='photos'").fetchone():
+            from photo_enhance import ensure_schema as _ensure_enhance_schema
+            _ensure_enhance_schema(con)
         # 标记数据库 schema 版本（与代码版本解耦）
         if con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             con.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)

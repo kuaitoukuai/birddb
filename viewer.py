@@ -26,6 +26,7 @@ import sqlite3
 import hashlib
 import threading
 import urllib.parse
+from collections import Counter
 from datetime import datetime
 
 sys.stdout.reconfigure(encoding='utf-8')
@@ -43,6 +44,7 @@ from flask import Flask, request, jsonify, send_file, Response
 
 import birddb
 import species_calendar as SC
+import photo_enhance as PE
 from _version import VERSION, COMPONENTS
 
 app = Flask(__name__)
@@ -63,8 +65,34 @@ MODEL_KEYS = list(MODEL_COLS)
 # 默认展示 AI 裁决（有则用，没有自动回落到融合结论）
 DEFAULT_MODEL = "arb"
 
-# /api/meta 的 60 秒内存缓存（P1-4：12 个 GROUP BY 聚合实测 350 ms）
-_META_CACHE = {}
+# 读请求结果缓存：以主库 + WAL 文件的大小/mtime 为失效信号，数据一改立即失效。
+_READ_CACHE = {}
+
+
+def _cache_sig():
+    sig = [DB]
+    # 注意不要包含 -shm：只读连接也会刷新它的 mtime，导致缓存几乎永不命中。
+    # 主库写/检查点会改 DB，正常写入会改 -wal（大小/时间），足以作失效信号。
+    for p in (DB, DB + "-wal"):
+        try:
+            st = os.stat(p)
+            sig.extend((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _cached_json(key, builder):
+    sig = _cache_sig()
+    hit = _READ_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    data = builder()
+    _READ_CACHE[key] = (sig, data)
+    return data
+
+
+_META_CACHE = {}   # 兼容 v3.6 引用；实际缓存统一走 _READ_CACHE
 
 
 # ============================== 基础工具 ==============================
@@ -278,65 +306,80 @@ def favicon():
 def api_meta():
     """元数据：日期、物种、各维度分布
 
-    优化（P1-4）：原来每次请求都重跑 12 个 GROUP BY 聚合（实测 350 ms）。
-    meta 只在数据变化时才有意义，加 60 秒内存缓存；改库后最多 1 分钟自动刷新。
+    优化：v3.7.0 改为一次扫描内存聚合；并统一按 DB 文件签名缓存，数据改动立即失效。
     """
-    global _META_CACHE
-    now = time.time()
-    if _META_CACHE and (now - _META_CACHE["at"]) < 60:
-        return jsonify(_META_CACHE["data"])
-    data = _build_meta()
-    _META_CACHE = {"at": now, "data": data}
-    return jsonify(data)
+    return jsonify(_cached_json("meta", _build_meta))
+
+
+_EXTRA_STAT_COLS = ("ai_age", "ai_sex", "ai_pose", "ai_habitat", "ai_quality",
+                    "ai_resident", "ai_protect", "ai_rarity", "ai_light",
+                    "ai_comp", "ai_env", "ai_plumage_cat")
 
 
 def _build_meta():
+    """一次顺序扫描 + Python 内存聚合，替代 25 次全表 GROUP BY。
+
+    返回结构与 v3.6.0 完全一致：dates / species[7 个模型] / actions /
+    n_pose / n_bt / n_ens / n_arb / n_arb_grp / n_extra / n_bd /
+    extra[12 维] / n_extra2 / aes_avg。
+    """
     c = con()
-    dates = []
-    for r in c.execute("SELECT DISTINCT %s d FROM photos p WHERE p.shot_at IS NOT NULL ORDER BY d DESC" % DATE_EXPR):
-        if r[0]:
-            dates.append(r[0].replace("-", ":"))
-    total_all = c.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
-    total_bird = c.execute("SELECT COUNT(*) FROM photos WHERE status='bird'").fetchone()[0]
-    species = {}
-    for k, (col, _p, _n) in MODEL_COLS.items():
-        # 修复（B6）：「无法判断」不是物种，不能出现在物种下拉/报表里。
-        # 它仍可通过「AI 存疑」筛选查到，只是不算一个物种条目。
-        species[k] = [[r[0], r[1]] for r in c.execute(
-            "SELECT %s s, COUNT(*) n FROM photos WHERE %s IS NOT NULL AND %s<>'' "
-            "AND %s<>'无法判断' GROUP BY s ORDER BY n DESC" % (col, col, col, col))]
-    # 动作 / 鸟眼覆盖
-    actions = {r[0] or "": r[1] for r in c.execute(
-        "SELECT action, COUNT(*) FROM photos GROUP BY action")}
-    n_pose = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(pose_at,'')<>''").fetchone()[0]
-    n_bt = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(species_bt,'')<>''").fetchone()[0]
-    n_ens = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(species_ens,'')<>''").fetchone()[0]
-    n_arb = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(species_ai2,'')<>''").fetchone()[0]
-    n_arb_grp = c.execute("SELECT COUNT(*) FROM bird_arbitration WHERE ok=1").fetchone()[0]
-    n_extra = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(ai_extra_at,'')<>''").fetchone()[0]
-    n_bd = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(species_bd,'')<>''").fetchone()[0]
-    extra_stats = {}
-    for col in ("ai_age", "ai_sex", "ai_pose", "ai_habitat", "ai_quality",
-                "ai_resident", "ai_protect", "ai_rarity", "ai_light",
-                "ai_comp", "ai_env", "ai_plumage_cat"):
-        try:
-            extra_stats[col] = {r[0]: r[1] for r in c.execute(
-                "SELECT %s, COUNT(*) FROM photos WHERE IFNULL(%s,'')<>'' GROUP BY %s"
-                % (col, col, col))}
-        except sqlite3.Error:
-            extra_stats[col] = {}
-    n_extra2 = c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(ai_extra2_at,'')<>''").fetchone()[0]
-    aes_avg = c.execute("SELECT ROUND(AVG(ai_aesthetic),1) FROM photos "
-                        "WHERE ai_aesthetic IS NOT NULL").fetchone()[0]
+    cols = ["shot_at", "status", "action", "pose_at", "species_bt", "species_ens",
+            "species_ai2", "ai_extra_at", "species_bd", "ai_extra2_at", "ai_aesthetic"] + list(_EXTRA_STAT_COLS)
+    cols = list(dict.fromkeys(cols + [v[0] for v in MODEL_COLS.values()]))
+    rows = c.execute("SELECT %s FROM photos" % ",".join(cols)).fetchall()
     c.close()
-    return {"db": os.path.basename(DB), "dates": dates, "n_dates": len(dates),
-            "total_all": total_all, "total_bird": total_bird,
+    dates = set()
+    species_c = {k: Counter() for k in MODEL_COLS}
+    actions = Counter()
+    extra_c = {col: Counter() for col in _EXTRA_STAT_COLS}
+    n_bird = n_pose = n_bt = n_ens = n_arb = n_extra = n_bd = n_extra2 = 0
+    aes_sum, aes_n = 0.0, 0
+    for r in rows:
+        shot = r["shot_at"]
+        if shot:
+            dates.add(str(shot)[:10].replace("-", ":"))
+        if r["status"] == "bird":
+            n_bird += 1
+        for k, (col, _pc, _name) in MODEL_COLS.items():
+            v = r[col]
+            if v is not None and v != "" and v != "无法判断":
+                species_c[k][v] += 1
+        actions[r["action"] or ""] += 1
+        if r["pose_at"]:
+            n_pose += 1
+        if r["species_bt"]:
+            n_bt += 1
+        if r["species_ens"]:
+            n_ens += 1
+        if r["species_ai2"]:
+            n_arb += 1
+        if r["ai_extra_at"]:
+            n_extra += 1
+        if r["species_bd"]:
+            n_bd += 1
+        for col in _EXTRA_STAT_COLS:
+            v = r[col]
+            if v is not None and v != "":
+                extra_c[col][v] += 1
+        if r["ai_extra2_at"]:
+            n_extra2 += 1
+        if r["ai_aesthetic"] is not None:
+            aes_sum += float(r["ai_aesthetic"])
+            aes_n += 1
+    species = {k: [[name, n] for name, n in cnt.most_common()] for k, cnt in species_c.items()}
+    extra_stats = {col: dict(cnt.most_common()) for col, cnt in extra_c.items()}
+    c2 = con()
+    n_arb_grp = c2.execute("SELECT COUNT(*) FROM bird_arbitration WHERE ok=1").fetchone()[0]
+    c2.close()
+    return {"db": os.path.basename(DB), "dates": sorted(dates, reverse=True), "n_dates": len(dates),
+            "total_all": len(rows), "total_bird": n_bird,
             "species": species, "version": VERSION,
-            "actions": actions, "n_pose": n_pose,
+            "actions": dict(actions.most_common()), "n_pose": n_pose,
             "n_bt": n_bt, "n_ens": n_ens,
             "n_arb": n_arb, "n_arb_grp": n_arb_grp,
             "n_extra": n_extra, "n_bd": n_bd, "extra": extra_stats,
-            "n_extra2": n_extra2, "aes_avg": aes_avg}
+            "n_extra2": n_extra2, "aes_avg": round(aes_sum / aes_n, 1) if aes_n else None}
 
 
 def _build_where(a):
@@ -720,8 +763,63 @@ def api_detail(pid):
                 except Exception:
                     arb[k] = []
     c.close()
+    try:
+        enhancements = PE.list_enhancements(DB, pid, limit=20)
+    except Exception:
+        enhancements = []
     return jsonify({"ok": True, "photo": dict(p), "detections": dets,
-                    "labels": labels, "tools": tools, "arb": arb})
+                    "labels": labels, "tools": tools, "arb": arb,
+                    "enhancements": enhancements})
+
+
+@app.route("/api/enhance", methods=["POST"])
+def api_enhance():
+    """按需生成保真后期成片（非破坏性，不覆盖原件/不改识别分）。
+
+    只走 CPU 的快速 natural/detail 流程；Real-ESRGAN 4x 超分请用 CLI：
+        python photo_enhance.py run --id <ID> --sr x4v3
+    """
+    d = request.get_json(silent=True) or {}
+    try:
+        pid = int(d.get("id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "缺少照片 id"}), 400
+    kind = d.get("kind") if d.get("kind") in ("crop", "full") else "crop"
+    profile = d.get("profile") if d.get("profile") in ("natural", "detail") else "natural"
+    try:
+        pad = max(0.0, min(0.6, float(d.get("pad", 0.15))))
+    except (TypeError, ValueError):
+        pad = 0.15
+    try:
+        rec = PE.enhance_photo(DB, pid, kind=kind, profile=profile, pad=pad,
+                               denoise="auto", sr="none", created_by="viewer")
+    except ValueError as e:
+        return jsonify({"ok": False, "msg": str(e)}), 404
+    except Exception as e:
+        return jsonify({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}), 500
+    return jsonify({"ok": True, "enhancement": rec})
+
+
+@app.route("/api/enhancements/<int:pid>")
+def api_enhancements(pid):
+    try:
+        rows = PE.list_enhancements(DB, pid, limit=50)
+    except Exception as e:
+        return jsonify({"ok": False, "msg": "%s: %s" % (type(e).__name__, e), "items": []}), 500
+    return jsonify({"ok": True, "items": rows})
+
+
+@app.route("/enhanced/<int:eid>")
+def enhanced_file(eid):
+    c = con()
+    r = c.execute("SELECT out_path FROM enhancements WHERE id=?", (eid,)).fetchone()
+    c.close()
+    if not r or not os.path.isfile(r["out_path"]):
+        return "增强成片不存在", 404
+    download = request.args.get("download") == "1"
+    fn = os.path.basename(r["out_path"])
+    return send_file(r["out_path"], mimetype="image/jpeg", max_age=604800,
+                     as_attachment=download, download_name=fn)
 
 
 @app.route("/api/export")
@@ -892,113 +990,154 @@ def api_knowledge():
 @app.route("/api/species")
 def api_species():
     """物种相册：每个物种的代表照 + 统计"""
-    c = con()
     mk = (request.args.get("model") or DEFAULT_MODEL).strip()
     if mk not in MODEL_COLS:
         mk = DEFAULT_MODEL
+    sig = _cache_sig()
+    hit = _READ_CACHE.get("species:" + mk)
+    if hit is not None and hit[0] == sig:
+        return jsonify(hit[1])
+    c = con()
     col, pcol, _ = MODEL_COLS[mk]
-    # 每个物种取综合分最高的一张当封面
-    # 修复（B6）：「无法判断」不算物种，排除（但可通过「AI 存疑」筛选找到）
+    # 每个物种取综合分最高的一张当封面。
+    # v3.7.0：原来每个物种再查一次封面（N+1），现改为一次窗口函数查询。
     rows = [dict(r) for r in c.execute("""
-        SELECT %s sp, COUNT(*) n, COUNT(DISTINCT p.group_id) g,
-               ROUND(AVG(p.species_ai2_p),3) ap,
-               ROUND(AVG(p.ai_aesthetic),1) aes,
-               MAX(p.score) best,
-               MIN(p.shot_at) t0, MAX(p.shot_at) t1
-        FROM photos p WHERE p.online=1 AND p.status='bird' AND IFNULL(%s,'')<>''
-          AND %s<>'无法判断'
-        GROUP BY sp ORDER BY n DESC""" % (col, col, col))]
+        WITH f AS (
+            SELECT p.id, p.%s AS sp, p.group_id, p.species_ai2_p, p.ai_aesthetic,
+                   p.score, p.shot_at
+            FROM photos p
+            WHERE p.online=1 AND p.status='bird'
+              AND p.%s IS NOT NULL AND p.%s<>'' AND p.%s<>'无法判断'
+        ), agg AS (
+            SELECT sp, COUNT(*) n, COUNT(DISTINCT group_id) g,
+                   ROUND(AVG(species_ai2_p),3) ap,
+                   ROUND(AVG(ai_aesthetic),1) aes,
+                   MAX(score) best, MIN(shot_at) t0, MAX(shot_at) t1
+            FROM f GROUP BY sp
+        ), ranked AS (
+            SELECT id, sp, ROW_NUMBER() OVER (
+                PARTITION BY sp ORDER BY score DESC NULLS LAST, id) rn
+            FROM f
+        )
+        SELECT agg.sp, agg.n, agg.g, agg.ap, agg.aes, agg.best, agg.t0, agg.t1,
+               ranked.id AS cover_id
+        FROM agg JOIN ranked ON ranked.sp=agg.sp AND ranked.rn=1
+        ORDER BY agg.n DESC""" % (col, col, col, col))]
     for d in rows:
-        cov = c.execute("""SELECT id FROM photos p
-                           WHERE p.online=1 AND p.status='bird' AND p.%s=?
-                           ORDER BY p.score DESC NULLS LAST, p.id LIMIT 1""" % col,
-                        (d["sp"],)).fetchone()
-        d["cover_id"] = cov["id"] if cov else None
         d["species"] = d["sp"]
     c.close()
-    return jsonify({"ok": True, "model": mk, "items": rows,
-                    "n_species": len(rows), "total": sum(x["n"] for x in rows)})
+    data = {"ok": True, "model": mk, "items": rows,
+            "n_species": len(rows), "total": sum(x["n"] for x in rows)}
+    _READ_CACHE["species:" + mk] = (sig, data)
+    return jsonify(data)
 
 
 @app.route("/api/report")
 def api_report():
-    """统计报表：按维度聚合，给数据看板用"""
+    """统计报表：一次有序扫描后在内存聚合，返回结构与 v3.6.0 一致。
+
+    v3.7.0：原版 18+ 次全表 GROUP BY，2.3 秒；现在 1 次 SELECT + Python Counter，
+    并按数据库文件签名缓存，重复打开看板接近 0 ms。
+    """
+    sig = _cache_sig()
+    hit = _READ_CACHE.get("report")
+    if hit is not None and hit[0] == sig:
+        return jsonify(hit[1])
     c = con()
     out = {}
+    dims = ("ai_age", "ai_sex", "ai_pose", "ai_habitat", "ai_quality",
+            "ai_resident", "ai_protect", "ai_rarity", "ai_comp", "ai_light",
+            "ai_env", "ai_plumage_cat", "action")
+    cols = list(dims) + ["online", "status", "shot_at", "species_ai2", "score",
+                         "ai_aesthetic", "ai_extra_at", "ai_extra2_at"]
+    rows = c.execute("SELECT %s FROM photos" % ",".join(cols)).fetchall()
+    dists = {d: Counter() for d in dims}
+    species_c = Counter()
+    by_date = {}
+    score_hist = Counter()
+    aes_hist = Counter()
+    protect_species = {}
+    total = online_n = bird_n = n_extra = n_extra2 = 0
+    for r in rows:
+        total += 1
+        on = bool(r["online"])
+        bird = on and r["status"] == "bird"
+        if on:
+            online_n += 1
+        if bird:
+            bird_n += 1
+        if bird:
+            for d in dims:
+                v = r[d]
+                if v is not None and v != "":
+                    dists[d][v] += 1
+            v = r["species_ai2"]
+            if v is not None and v != "" and v != "无法判断":
+                species_c[v] += 1
+            sc = r["score"]
+            if sc is not None:
+                score_hist[int(sc / 10) * 10] += 1
+            aes = r["ai_aesthetic"]
+            if aes is not None:
+                aes_hist[int(aes / 10) * 10] += 1
+            prot = r["ai_protect"]
+            if prot:
+                s = protect_species.setdefault(prot, set())
+                if v is not None:
+                    s.add(v)
+        if on and r["shot_at"] is not None:
+            d = str(r["shot_at"])[:10]
+            cell = by_date.setdefault(d, [0, 0])
+            cell[0] += 1
+            if r["status"] == "bird":
+                cell[1] += 1
+        if r["ai_extra_at"]:
+            n_extra += 1
+        if r["ai_extra2_at"]:
+            n_extra2 += 1
 
-    def dist(col, where="online=1 AND status='bird'", limit=20):
-        return [[r[0], r[1]] for r in c.execute(
-            "SELECT %s v, COUNT(*) n FROM photos WHERE %s AND IFNULL(%s,'')<>'' "
-            "GROUP BY v ORDER BY n DESC LIMIT %d" % (col, where, col, limit))]
+    # API 键名沿用 v3.6.0（age/sex/...），内部列名是 ai_age/ai_sex/...
+    out_names = {"ai_age": "age", "ai_sex": "sex", "ai_pose": "pose",
+                 "ai_habitat": "habitat", "ai_quality": "quality",
+                 "ai_resident": "resident", "ai_protect": "protect",
+                 "ai_rarity": "rarity", "ai_comp": "comp", "ai_light": "light",
+                 "ai_env": "env", "ai_plumage_cat": "plumage_cat", "action": "action"}
+    for d in dims:
+        out[out_names[d]] = [[v, n] for v, n in dists[d].most_common(20)]
+    out["species"] = [[v, n] for v, n in species_c.most_common(30)]
+    out["by_date"] = [[d, v[0], v[1]] for d, v in sorted(by_date.items(), reverse=True)]
+    out["score_hist"] = [[b, score_hist[b]] for b in sorted(score_hist)]
+    out["aesthetic_hist"] = [[b, aes_hist[b]] for b in sorted(aes_hist)]
+    out["protect_species"] = {k: len(v) for k, v in protect_species.items()}
 
-    out["age"] = dist("ai_age")
-    out["sex"] = dist("ai_sex")
-    out["pose"] = dist("ai_pose")
-    out["habitat"] = dist("ai_habitat")
-    out["quality"] = dist("ai_quality")
-    out["resident"] = dist("ai_resident")
-    out["protect"] = dist("ai_protect")
-    out["rarity"] = dist("ai_rarity")
-    out["comp"] = dist("ai_comp")
-    out["light"] = dist("ai_light")
-    out["env"] = dist("ai_env")
-    out["plumage_cat"] = dist("ai_plumage_cat")
-    out["action"] = dist("action")
-    # 修复（B6）：「无法判断」不是物种
-    out["species"] = [[r[0], r[1]] for r in c.execute("""
-        SELECT species_ai2 v, COUNT(*) n FROM photos
-        WHERE online=1 AND status='bird' AND IFNULL(species_ai2,'')<>''
-          AND species_ai2<>'无法判断'
-        GROUP BY v ORDER BY n DESC LIMIT 30""")]
-
-    # 按天统计
-    out["by_date"] = [[r[0], r[1], r[2]] for r in c.execute("""
-        SELECT substr(shot_at,1,10) d, COUNT(*) n, SUM(status='bird') b
-        FROM photos WHERE online=1 AND shot_at IS NOT NULL
-        GROUP BY d ORDER BY d DESC""")]
-
-    # 分数分布
-    out["score_hist"] = [[r[0], r[1]] for r in c.execute("""
-        SELECT CAST(score/10 AS INT)*10 b, COUNT(*) n FROM photos
-        WHERE online=1 AND status='bird' AND score IS NOT NULL
-        GROUP BY b ORDER BY b""")]
-
-    # 美学分布
-    out["aesthetic_hist"] = [[r[0], r[1]] for r in c.execute("""
-        SELECT CAST(ai_aesthetic/10 AS INT)*10 b, COUNT(*) n FROM photos
-        WHERE online=1 AND status='bird' AND ai_aesthetic IS NOT NULL
-        GROUP BY b ORDER BY b""")]
-
-    # 保护级别统计
-    prot = {r[0]: r[1] for r in c.execute("""
-        SELECT ai_protect, COUNT(DISTINCT species_ai2) FROM photos
-        WHERE online=1 AND status='bird' AND IFNULL(ai_protect,'')<>''
-        GROUP BY ai_protect""")}
-    out["protect_species"] = prot
-
-    # 汇总
-    out["summary"] = {
-        "total": c.execute("SELECT COUNT(*) FROM photos").fetchone()[0],
-        "online": c.execute("SELECT COUNT(*) FROM photos WHERE online=1").fetchone()[0],
-        "bird": c.execute("SELECT COUNT(*) FROM photos WHERE online=1 AND status='bird'").fetchone()[0],
-        "groups": c.execute("SELECT COUNT(*) FROM groups").fetchone()[0],
-        "species": c.execute("SELECT COUNT(DISTINCT species_ai2) FROM photos "
-                            "WHERE online=1 AND status='bird' AND IFNULL(species_ai2,'')<>'' "
-                            "AND species_ai2<>'无法判断'").fetchone()[0],
-        "arb_groups": c.execute("SELECT COUNT(*) FROM bird_arbitration WHERE ok=1").fetchone()[0],
-        "n_extra": c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(ai_extra_at,'')<>''").fetchone()[0],
-        "n_extra2": c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(ai_extra2_at,'')<>''").fetchone()[0],
-        "n_knowledge": c.execute("SELECT COUNT(*) FROM bird_knowledge").fetchone()[0],
-    }
+    c2 = con()
+    groups_n = c2.execute("SELECT COUNT(*) FROM groups").fetchone()[0]
+    arb_groups = c2.execute("SELECT COUNT(*) FROM bird_arbitration WHERE ok=1").fetchone()[0]
+    try:
+        knowledge_n = c2.execute("SELECT COUNT(*) FROM bird_knowledge").fetchone()[0]
+    except sqlite3.Error:
+        knowledge_n = 0
     c.close()
+    c2.close()
+    out["summary"] = {
+        "total": total, "online": online_n, "bird": bird_n,
+        "groups": groups_n, "species": len(species_c), "arb_groups": arb_groups,
+        "n_extra": n_extra, "n_extra2": n_extra2, "n_knowledge": knowledge_n,
+    }
+    _READ_CACHE["report"] = (sig, out)
     return jsonify(out)
+
+
+def _calendar_cached():
+    """保留接口返回的生成时间为本次请求时间；底层矩阵按 DB 文件签名缓存。"""
+    return dict(_cached_json("calendar", lambda: SC.build_calendar(DB)), generated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
 
 
 @app.route("/api/calendar")
 def api_calendar():
-    """物种 × 日期拍摄时间表（数据实时从当前 DB 计算，不缓存）"""
+    """物种 × 日期拍摄时间表（按 DB 签名缓存，数据一改立即重建）"""
     try:
-        return jsonify(SC.build_calendar(DB))
+        return jsonify(_calendar_cached())
     except Exception as e:
         return jsonify({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}), 500
 
@@ -1009,7 +1148,7 @@ def api_calendar_csv():
     if kind not in ("matrix", "date_detail", "date_summary", "species_summary"):
         kind = "matrix"
     try:
-        data = SC.build_calendar(DB)
+        data = _calendar_cached()
         fn, payload = SC.csv_bytes(data, kind)
     except Exception as e:
         return Response("导出失败：%s" % e, status=500, mimetype="text/plain")
@@ -1022,7 +1161,7 @@ def api_calendar_csv():
 def api_calendar_xlsx():
     import tempfile
     try:
-        data = SC.build_calendar(DB)
+        data = _calendar_cached()
         fd, tmp = tempfile.mkstemp(suffix=".xlsx", prefix="species_calendar_")
         os.close(fd)
         try:
@@ -1046,7 +1185,7 @@ def api_calendar_xlsx():
 @app.route("/api/calendar.html")
 def api_calendar_html():
     try:
-        data = SC.build_calendar(DB)
+        data = _calendar_cached()
         return Response(SC.render_html(data), mimetype="text/html")
     except Exception as e:
         return Response("生成失败：%s" % e, status=500, mimetype="text/html")
@@ -1055,16 +1194,31 @@ def api_calendar_html():
 @app.route("/api/stats")
 def api_stats():
     """筛选面板用不到，但便于命令行核对"""
+    # v3.7.0：一次扫描替代十余次 COUNT(DISTINCT col)/GROUP BY，并按 DB 签名缓存。
+    sig = _cache_sig()
+    hit = _READ_CACHE.get("stats")
+    if hit is not None and hit[0] == sig:
+        return jsonify(hit[1])
     c = con()
     out = {}
-    out["status"] = {r[0]: r[1] for r in c.execute("SELECT status,COUNT(*) FROM photos GROUP BY status")}
-    out["verdict"] = {r[0] or "none": r[1] for r in c.execute(
-        "SELECT verdict,COUNT(*) FROM labels GROUP BY verdict")}
-    out["dates"] = [[r[0], r[1]] for r in c.execute(
-        "SELECT %s d, COUNT(*) FROM photos p WHERE p.shot_at IS NOT NULL GROUP BY d ORDER BY d DESC" % DATE_EXPR)]
-    out["models"] = {k: c.execute("SELECT COUNT(*) FROM photos WHERE IFNULL(%s,'')<>''" % v[0]).fetchone()[0]
-                     for k, v in MODEL_COLS.items()}
+    status_c, verdict_c, date_c = Counter(), Counter(), Counter()
+    model_c = {k: 0 for k in MODEL_COLS}
+    cols = ["status", "shot_at"] + [v[0] for v in MODEL_COLS.values()]
+    for r in c.execute("SELECT %s FROM photos" % ",".join(cols)):
+        status_c[r["status"]] += 1
+        if r["shot_at"] is not None:
+            date_c[str(r["shot_at"])[:10].replace("-", ":")] += 1
+        for k, (col, _pc, _name) in MODEL_COLS.items():
+            if r[col]:
+                model_c[k] += 1
+    for r in c.execute("SELECT verdict,COUNT(*) FROM labels GROUP BY verdict"):
+        verdict_c[r[0] or "none"] += r[1]
     c.close()
+    out["status"] = dict(status_c)
+    out["verdict"] = dict(verdict_c)
+    out["dates"] = [[d, date_c[d]] for d in sorted(date_c, reverse=True)]
+    out["models"] = model_c
+    _READ_CACHE["stats"] = (sig, out)
     return jsonify(out)
 
 

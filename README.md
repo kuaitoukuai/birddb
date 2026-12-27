@@ -5,7 +5,8 @@
 > **📋 优化方案：[`优化升级方案_20261215.md`](优化升级方案_20261215.md)**（v3.0.0 实现 P0→P4；v3.1.0 修复连拍分组缺陷；v3.2.0 AI 判断补齐 100%）
 > **📊 项目总结：[`项目总结_20261215.md`](项目总结_20261215.md)**（现状 / 技术决策 / 踩过的坑 / 后续方向）
 > **🔖 版本管理：[`版本管理.md`](版本管理.md)**（发版 6 步流程 / release.py 8 项校验 / git 规范 / 备份回滚）
-> **📷 后期处理：[`后期处理调研_20261215.md`](后期处理调研_20261215.md)**（超分/降噪/锐化/校色四方向调研与选型）
+> **📷 后期处理：[`后期处理调研_20261215.md`](后期处理调研_20261215.md)**（调研；v3.7.0 已落地 `photo_enhance.py`）
+> **🚀 本轮迭代：[`增强与加速_20261227.md`](增强与加速_20261227.md)**（v3.6.0 → v3.7.0：保真后期、Real-ESRGAN 4x、纯 Rust 读库、API 提速、基准与备选方案）
 
 把「选鸟片」从一次性脚本变成**可累积的资产**：每张照片只分析一次，之后所有筛选、导出、统计都走数据库。
 
@@ -16,10 +17,12 @@
 - 物种拍摄时间表：**按物种×日期 / 按日期×物种**（查看器 📅 时间表 + SQL 视图 + CSV/XLSX/HTML，v3.6.0）
 - 一条命令导入一整张卡，**已处理过的自动跳过**（3143 张重扫 2.5 秒）
 - 人工决策（入选/剔除/物种）写进库，导出可 1:1 还原
+- **v3.7.0 新增非破坏性后期成片**：保真提亮/高 ISO 降噪/温和锐化 + 可选 Real-ESRGAN 4x；成片登记在 `enhancements` 表，不覆盖原件，不改识别或评分
+- **v3.7.0 新增纯 Rust 只读核心 `birddb-rs 0.2.0`**：不启动 Python，直接读 Windows 自带的 `winsqlite3.dll`；看板的元数据/报表/统计/物种/时间表冷查询提速 4–7 倍，热缓存约 1 ms（Flask test client 内；真实 HTTP 约 3–27 ms）
 
 ---
 
-## 常用命令速查（v3.6.0）
+## 常用命令速查（v3.7.0）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -37,6 +40,19 @@ PYTHONIOENCODING=utf-8 "$PY" timeline.py --html      # 时间线图表
 PYTHONIOENCODING=utf-8 "$PY" species_calendar.py build --out-dir "../望远镜2026.12.10"  # 物种×日期时间表（CSV/XLSX/HTML）
 PYTHONIOENCODING=utf-8 "$PY" species_calendar.py summary  # 终端看两张时间表摘要
 PYTHONIOENCODING=utf-8 "$PY" protect_check.py --csv  # 保护物种清单
+
+# —— 后期增强（v3.7.0，成片写到 enhanced/，原件不动）——
+PYTHONIOENCODING=utf-8 "$PY" photo_enhance.py run --id 17879              # 自然保真后期（裁切）
+PYTHONIOENCODING=utf-8 "$PY" photo_enhance.py run --id 17879 --profile detail
+PYTHONIOENCODING=utf-8 "$PY" photo_enhance.py run --id 15597 --sr x4v3     # 可选 Real-ESRGAN 4x
+PYTHONIOENCODING=utf-8 "$PY" photo_enhance.py download-models             # 首次需下权重（SHA-256 校验）
+PYTHONIOENCODING=utf-8 "$PY" photo_enhance.py list                        # 看成片登记
+
+# —— 纯 Rust 只读分析（v3.7.0，可选；不装 Python 也能单独跑）——
+# 先 cargo build --release --manifest-path rust-birddb/Cargo.toml（Windows 自带 winsqlite3.dll）
+rust-birddb\target\release\birddb-rs.exe 鸟片库.db status
+rust-birddb\target\release\birddb-rs.exe 鸟片库.db species
+rust-birddb\target\release\birddb-rs.exe 鸟片库.db top 60 --out top60.csv
 
 # —— 数据维护 ——
 PYTHONIOENCODING=utf-8 "$PY" birddb.py backup        # 备份（带 schema 版本）
@@ -80,6 +96,8 @@ dedupe.py            相似帧聚类
 birdbench.py         真值基准
 
 pipeline.py          一键流水线（12 步）
+photo_enhance.py     非破坏性后期：保真调色/降噪/锐化 + 可选 Real-ESRGAN 4x（v3.7.0）
+rust-birddb/         纯 Rust 只读 CLI 0.2.0：status / species / csv / top（v3.7.0）
 release.py           版本管理（8 项校验）
 ```
 
@@ -702,10 +720,11 @@ PYTHONIOENCODING=utf-8 "$PY" make_tool_report.py
 
 ## 版本管理
 
-**当前版本：`v1.5.0`（2026-12-11）· 数据库 schema：`v4`**
+**当前版本：`v3.7.0`（2026-12-27）· 数据库 schema：`v11`**
 
 ```bash
 PYTHONIOENCODING=utf-8 "$PY" birddb.py version
+PYTHONIOENCODING=utf-8 "$PY" release.py check
 ```
 
 输出项目版本、schema 版本、数据条数和全部组件版本。
@@ -714,23 +733,21 @@ PYTHONIOENCODING=utf-8 "$PY" birddb.py version
 - 版本号定义在 `_version.py`，改版本只改这一个文件，其他脚本 import
 - 主版本＝形态变化（脚本→数据库 v1.0.0）；次版本＝新能力链；修订号＝小修/统计/文档
 - 数据库 schema 版本独立（`PRAGMA user_version`），与项目版本解耦；`connect()` 自动补列建表并写版本号
+- 当前仓库是 git（分支 master，tag 到 v3.6.0 为历史基线）；新版本 v3.7.0 交付时由发版流程打 tag
 
-**历史版本**（从 12-08 追溯编号，详见 `CHANGELOG.md`）：
+**近期版本**（完整历史见 [`CHANGELOG.md`](CHANGELOG.md)）：
 
 | 版本 | 日期 | 事件 |
 |---|---|---|
-| v0.1.0 | 12-08 上午 | 甄选 v1：CR2 抽帧 + YOLO + 相位堆栈 |
-| v0.2.0 | 12-08 晚 | 甄选 v2：RAW 全解码 + ECC + 自适应锐化 |
-| v0.3.0 | 12-10 | 全量精华 3097 → 156 张 |
-| v0.4.0 / v0.4.1 | 12-10 | 精修 v1 / v2（8 张） |
 | v1.0.0 | 12-10 | 建库，一次性脚本 → 可累积数据库 |
-| v1.1.0 | 12-11 上午 | online 失效机制 + 新批次入库 |
-| v1.2.0 | 12-11 15:40 | relocate + Z 盘迁移 + CLIP 39 种 |
-| v1.3.0 | 12-11 15:46 | EXIF 曝光参数全量回填 |
-| v1.4.0 | 12-11 16:03 | 高分片快门/ISO 统计 |
-| v1.5.0 | 12-11 16:50 | 5 工具统一入库，2 家实测 |
-| **v1.5.1** | 12-11 17:30 | SuperPicky 源码 CLI 实测 30 张 |
+| v2.0.0 | 12-14 | AI 年龄/性别/姿态等七维 + 鸟眼/动作 + 开源项目实测 |
+| v2.1.0 | 12-14 | 版本管理 + 一键流水线 + AI 生态美学 |
+| v3.0.0 | 12-15 | 按优化方案整改 P0→P4，20 项 pytest |
+| v3.4.0 | 12-15 | Z 盘全量入库 + 内容哈希/EXIF 补齐 + TOPIQ + 后期调研；**当时已加 schema v10 的列，但 `SCHEMA_VERSION` 误留 9（v3.7.0 修正）** |
+| v3.5.0 | 12-16 | 按 EXIF 拍摄日期重排 + 清 50.79 GB 重复 |
+| v3.6.0 | 12-25 | 12-24 新批次 + 漏检救回 67 张 + 物种拍摄时间表 |
+| **v3.7.0** | **12-27** | **非破坏性保真后期 + Real-ESRGAN 4x（直接 PyTorch 权重）；纯 Rust `birddb-rs 0.2.0` 原生读 SQLite；看板聚合缓存，API 冷查询快 4–7 倍；schema v11 补记 v10 + `enhancements` 表** |
 
-**发版四步**：改 `_version.py` → 升 `SCHEMA_VERSION`（若动表）→ 更新 `CHANGELOG.md` → 跑 `birddb.py version` + viewer 浏览器验证。
+**发版**：改 `_version.py` → 升 `SCHEMA_VERSION`（若动表）→ 更新 `CHANGELOG.md` / `README.md` → `pytest` + `release.py check` → commit + `release.py tag`。
 
-> ⚠️ 项目根目录**不是 git 仓库**。版本历史靠 `CHANGELOG.md` + `.workbuddy/memory/` 日志，没有 code diff 可回溯。若要 `git init`，务必排除照片目录和 `鸟片库.db`。
+> 照片、模型权重与数据库不进入 git；成片目录 `enhanced/` 也在 `.gitignore`。
