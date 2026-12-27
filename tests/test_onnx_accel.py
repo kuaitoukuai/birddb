@@ -237,3 +237,100 @@ class TestParity:
             assert max(abs(a["conf"] - b["conf"]) for a, b in zip(pt, on)) < 1e-3
             assert max(max(abs(x - y) for x, y in zip(a["box"], b["box"]))
                        for a, b in zip(pt, on)) < 0.05
+
+
+# --------------------------------------------------------------------------- #
+# 回归：类感知 NMS / 只读 URI / benchmark 数据保留 / OV IR 缓存失效
+# --------------------------------------------------------------------------- #
+
+def test_decode_yolo_multiclass_nms_is_class_aware():
+    """两个同框不同类：ultralytics 保留 2 个（class offset），旧实现对多类也只剩 1 个。"""
+    import numpy as np
+    pred = np.zeros((1, 84, 2), dtype=np.float32)
+    pred[0, 0:4, 0] = [100, 100, 50, 50]
+    pred[0, 0:4, 1] = [100, 100, 50, 50]
+    pred[0, 4 + 14, 0] = 0.90
+    pred[0, 4 + 0, 1] = 0.80
+    kw = dict(lb_shape=(640, 640), orig_shape=(640, 640), conf=0.30, iou=0.70, max_det=300)
+    out = onnx_models.decode_yolo_output(pred, classes=(0, 14), **kw)
+    assert [o["cls"] for o in out] == [14, 0]
+    out_all = onnx_models.decode_yolo_output(pred, classes=None, return_all_classes=True, **kw)
+    assert len(out_all) == 2
+    # 同一类的高 IoU 框仍必须互相抑制（旧单类语义不能回归）
+    same = pred.copy()
+    same[0, 4 + 0, 1] = 0.0
+    same[0, 4 + 14, 1] = 0.80
+    assert len(onnx_models.decode_yolo_output(same, classes=(14,), **kw)) == 1
+    # 与 ultralytics 的 classes=[0,14] 结果对齐
+    pytest.importorskip("ultralytics")
+    import torch
+    from ultralytics.utils.nms import non_max_suppression
+    ref = non_max_suppression(torch.from_numpy(pred), conf_thres=0.30, iou_thres=0.70,
+                              classes=[0, 14], multi_label=False, max_det=300)[0]
+    assert sorted(int(v) for v in ref[:, 5].tolist()) == [0, 14]
+
+
+def test_reading_db_handles_hash_in_path(tmp_path, monkeypatch):
+    """DB 路径含 '#' 时旧 URI 会截断成另一个空库（no such table）。"""
+    import sqlite3
+    import onnx_benchmark as B
+    d = tmp_path / "a#b"
+    d.mkdir()
+    p = d / "t.db"
+    c = sqlite3.connect(str(p))
+    c.execute("create table t(x)")
+    c.execute("insert into t values(42)")
+    c.commit()
+    c.close()
+    monkeypatch.setattr(B, "DB", str(p))
+    con = B.reading_db()
+    try:
+        assert con.execute("select x from t").fetchone()[0] == 42
+    finally:
+        con.close()
+
+
+def test_onnx_benchmark_parity_does_not_clobber_dedicated_e2e(tmp_path, monkeypatch):
+    """补跑 --section parity 不能覆盖 --section e2e 的专用干净计时。"""
+    import json as _json
+    import onnx_benchmark as B
+    out = tmp_path / "bench.json"
+    out.write_text(_json.dumps({"latency": {"end_to_end": {"source": "clean-e2e"}}}),
+                   encoding="utf-8")
+    monkeypatch.setattr(B, "environment", lambda: {})
+    monkeypatch.setattr(B, "git_info", lambda: {})
+    monkeypatch.setattr(B, "artifact_info", lambda: {})
+    monkeypatch.setattr(B, "collect_parity", lambda **kw: ({"p": 1}, {"source": "dirty"}, None))
+    monkeypatch.setattr(B, "run_latency", lambda **kw: {"fresh": 1})
+    monkeypatch.setattr(sys, "argv", ["onnx_benchmark.py", "--out", str(out), "--section", "parity"])
+    B.main()
+    got = _json.loads(out.read_text(encoding="utf-8"))
+    assert got["latency"]["end_to_end"] == {"source": "clean-e2e"}   # 专用结果保留
+    assert got["parity"]["e2e_inline"] == {"source": "dirty"}        # 参考计时另存
+
+
+def test_openvino_ir_cache_invalidates_on_onnx_change(tmp_path):
+    import json as _json
+    import openvino_benchmark as OV
+    onnx = tmp_path / "m.onnx"
+    onnx.write_bytes(b"one")
+    xml = tmp_path / "m.xml"
+    xml.write_bytes(b"<x/>")
+    (tmp_path / "m.bin").write_bytes(b"bin")
+    sidecar = tmp_path / "m.xml.src.json"
+    sidecar.write_text(_json.dumps(OV._ir_source_sig(str(onnx))), encoding="utf-8")
+    assert OV._ir_cache_valid(str(onnx), str(xml))
+    # 旧版没有 sidecar 的缓存一律当作失效（会自动重建一次）
+    sidecar.unlink()
+    assert not OV._ir_cache_valid(str(onnx), str(xml))
+    sidecar.write_text(_json.dumps(OV._ir_source_sig(str(onnx))), encoding="utf-8")
+    assert OV._ir_cache_valid(str(onnx), str(xml))
+    # 大小变了 → 失效
+    onnx.write_bytes(b"two-longer")
+    assert not OV._ir_cache_valid(str(onnx), str(xml))
+    sidecar.write_text(_json.dumps(OV._ir_source_sig(str(onnx))), encoding="utf-8")
+    assert OV._ir_cache_valid(str(onnx), str(xml))
+    # size 不变但 mtime 变了（重导出）→ 失效
+    st = onnx.stat()
+    os.utime(onnx, (st.st_atime, st.st_mtime + 10))
+    assert not OV._ir_cache_valid(str(onnx), str(xml))

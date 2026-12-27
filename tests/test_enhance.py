@@ -129,6 +129,44 @@ def test_prepared_crop_maps_box_with_padding():
     assert froi == {"x": 0, "y": 0, "w": 200, "h": 100} and full.shape == img.shape
 
 
+def test_list_enhancements_is_readonly_and_missing_table_is_empty(tmp_path):
+    """list_enhancements 不再 ensure_schema/写库；老库无表返回 []（/api/detail 热路径）。"""
+    db = tmp_path / "noenh.db"
+    c = sqlite3.connect(str(db))
+    c.execute("CREATE TABLE photos (id INTEGER PRIMARY KEY)")
+    c.commit()
+    c.close()
+    before = db.read_bytes()
+    assert PE.list_enhancements(str(db)) == []
+    assert db.read_bytes() == before          # 没写库/没建表
+    c = sqlite3.connect(str(db))
+    tabs = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    c.close()
+    assert "enhancements" not in tabs          # 旧实现会在这里 executeScript 建表
+
+    # 表存在 + 一行数据：只读查询能读出来
+    c = sqlite3.connect(str(db))
+    PE.ensure_schema(c)
+    c.execute("""INSERT INTO enhancements(photo_id,engine_version,mode,kind,out_path,
+                width,height,bytes,cache_key,created_at)
+                VALUES(1,'test','finish','crop','out.jpg',10,10,1,'k1','now')""")
+    c.commit()
+    c.close()
+    rows = PE.list_enhancements(str(db))
+    assert len(rows) == 1 and rows[0]["cache_key"] == "k1"
+    rows = PE.list_enhancements(str(db), photo_id=1, limit=5)
+    assert len(rows) == 1
+
+    # 只读文件也能查（只读连接不开写事务）
+    os.chmod(db, 0o444)
+    try:
+        assert len(PE.list_enhancements(str(db))) == 1
+    finally:
+        os.chmod(db, 0o666)
+    # 库文件不存在也不崩（OperationalError → []）
+    assert PE.list_enhancements(str(tmp_path / "absent.db")) == []
+
+
 @pytest.mark.skipif(not os.path.isfile(PE._model_file("x4v3")),
                     reason="Real-ESRGAN compact 权重未下载（可选模型，不随仓库分发）")
 def test_superres_x4v3_small_patch_shape_and_range():

@@ -81,7 +81,9 @@ def _stats_num(vals, digits=6):
 
 
 def reading_db():
-    uri = "file:" + DB.replace("\\", "/") + "?mode=ro"
+    from pathlib import Path
+    # as_uri() percent-encodes '#'/'%'/'空格' 等；直接拼 "file:" + 路径会让 # 被当成 fragment。
+    uri = Path(DB).resolve().as_uri() + "?mode=ro"
     con = sqlite3.connect(uri, uri=True)
     con.row_factory = sqlite3.Row
     return con
@@ -414,22 +416,23 @@ def collect_parity(n=PARITY_N, seed=PARITY_SEED, threads=6, keep_preview=False):
             break
         tries += 1
         r = getrow(pid)
-        dt, img = _perf(lambda: birddb.load_preview(r["path"], r["ext"]))
+        dt, img = _perf(lambda r=r: birddb.load_preview(r["path"], r["ext"]))
         if img is None or not getattr(img, "size", 0):
             continue
         # frame for BirdTrace（复用刚解码的 img，不再读盘；make_frame 接受 load_preview 回调）
-        df, frame = _perf(lambda: species_bt.make_frame(r, 0.40, lambda _p, _e, _img=img: _img))
+        df, frame = _perf(lambda r=r, img=img: species_bt.make_frame(
+            r, 0.40, lambda _p, _e, _img=img: _img))
         if frame is None:
             continue
-        dc, (pil, _err) = _perf(lambda: topiq_score.crop_for_topiq(r))
+        dc, (pil, _err) = _perf(lambda r=r: topiq_score.crop_for_topiq(r))
         if pil is None:
             continue
 
         # ---- YOLO 1280 (计时用) + 640（不进入端到端计时）----
-        tp, pt1280 = _perf(lambda: _pt_yolo(y1280, img, 1280, 0.30))
-        to, on1280 = _perf(lambda: o_y1280.detect(img, imgsz=1280, conf=0.30))
-        tp640_ms, pt640 = _perf(lambda: _pt_yolo(y640, img, 640, 0.30))
-        to640_ms, on640 = _perf(lambda: o_y640.detect(img, imgsz=640, conf=0.30))
+        tp, pt1280 = _perf(lambda img=img: _pt_yolo(y1280, img, 1280, 0.30))
+        to, on1280 = _perf(lambda img=img: o_y1280.detect(img, imgsz=1280, conf=0.30))
+        tp640_ms, pt640 = _perf(lambda img=img: _pt_yolo(y640, img, 640, 0.30))
+        to640_ms, on640 = _perf(lambda img=img: o_y640.detect(img, imgsz=640, conf=0.30))
         _yolo_acc_add(accs["yolo_1280"], pt1280, on1280, img.shape, birddb.plausible)
         _yolo_acc_add(accs["yolo_640"], pt640, on640, img.shape, birddb.plausible)
 
@@ -437,15 +440,15 @@ def collect_parity(n=PARITY_N, seed=PARITY_SEED, threads=6, keep_preview=False):
         arr = np.asarray(frame)
         x = arr.astype(np.float32) / 255.0
         t1 = (torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))[None] - mean) / std
-        tbp, lpt = _perf(lambda: bt_model(t1))
-        tbo, lon = _perf(lambda: o_bt.logits(t1.numpy()))
+        tbp, lpt = _perf(lambda t1=t1: bt_model(t1))
+        tbo, lon = _perf(lambda t1=t1: o_bt.logits(t1.numpy()))
         lpt = lpt.detach().float().cpu().numpy()
         lon = np.asarray(lon, dtype=np.float32)
         bt_pt_single.append(lpt[0]); bt_on_single.append(lon[0])
 
         # ---- TOPIQ 单张 ----
-        ttp, spt = _perf(lambda: topiq_score.score_one(tq_model, torch, pil))
-        tto, son = _perf(lambda: o_tq.score_pil(pil))
+        ttp, spt = _perf(lambda pil=pil: topiq_score.score_one(tq_model, torch, pil))
+        tto, son = _perf(lambda pil=pil: o_tq.score_pil(pil))
         tq_pt.append(float(spt)); tq_on.append(float(son))
 
         frames_u8.append(arr); tq_pil_u8.append(np.asarray(pil))
@@ -682,24 +685,25 @@ def collect_e2e(n=16, seed=PARITY_SEED, threads=6):
         if len(used) >= n:
             break
         r = getrow(pid)
-        dl, img = _perf(lambda: birddb.load_preview(r["path"], r["ext"]))
+        dl, img = _perf(lambda r=r: birddb.load_preview(r["path"], r["ext"]))
         if img is None or not getattr(img, "size", 0):
             continue
-        df, frame = _perf(lambda: species_bt.make_frame(r, 0.40, lambda _p, _e, _i=img: _i))
+        df, frame = _perf(lambda r=r, img=img: species_bt.make_frame(
+            r, 0.40, lambda _p, _e, _i=img: _i))
         if frame is None:
             continue
-        dc, (pil, _err) = _perf(lambda: topiq_score.crop_for_topiq(r))
+        dc, (pil, _err) = _perf(lambda r=r: topiq_score.crop_for_topiq(r))
         if pil is None:
             continue
-        tpy, _ = _perf(lambda: _pt_yolo(y_pt, img, 1280, 0.30))
-        toy, _ = _perf(lambda: oy.detect(img, imgsz=1280, conf=0.30))
+        tpy, _ = _perf(lambda img=img: _pt_yolo(y_pt, img, 1280, 0.30))
+        toy, _ = _perf(lambda img=img: oy.detect(img, imgsz=1280, conf=0.30))
         arr = np.asarray(frame)
         xx = arr.astype(np.float32) / 255.0
         t1 = (torch.from_numpy(np.ascontiguousarray(xx.transpose(2, 0, 1)))[None] - mean) / std
-        tbp, _ = _perf(lambda: bt_model(t1))
-        tbo, _ = _perf(lambda: ob.logits(t1.numpy()))
-        ttp, _ = _perf(lambda: topiq_score.score_one(tq_model, torch, pil))
-        tto, _ = _perf(lambda: ot.score_pil(pil))
+        tbp, _ = _perf(lambda t1=t1: bt_model(t1))
+        tbo, _ = _perf(lambda t1=t1: ob.logits(t1.numpy()))
+        ttp, _ = _perf(lambda pil=pil: topiq_score.score_one(tq_model, torch, pil))
+        tto, _ = _perf(lambda pil=pil: ot.score_pil(pil))
         for k, v in (("load_preview_ms", dl), ("make_frame_ms", df), ("topiq_crop_ms", dc),
                      ("yolo1280_pt_ms", tpy), ("yolo1280_onnx_ms", toy),
                      ("bt_pt_single_ms", tbp), ("bt_onnx_single_ms", tbo),
@@ -777,6 +781,10 @@ def run_latency(threads_list=BENCH_THREADS, quick=False):
     import onnx_models
     from ultralytics import YOLO
 
+    if quick:
+        # --quick：只跑 6 线程、YOLO 只跑 1280、BT/TOPIQ 只跑 batch=1（仍是同一套计时规则）。
+        threads_list = (6,)
+
     print("[latency] 选取一张真实预览图做 YOLO 基准...", flush=True)
     con = reading_db()
     ids = [int(r[0]) for r in con.execute(
@@ -815,7 +823,9 @@ def run_latency(threads_list=BENCH_THREADS, quick=False):
                        "fuse/channels_last 初始化后再测 forward，避免第一轮 PT forward 偏慢的假象",
         "birdtrace_topiq": "batch 1/4/8 × threads 1/3/6 的 6 个组合；随机张量 (fixed seed) "
                            "float32；BT 输入已归一化 (B,3,384,384)，TOPIQ 输入 (B,3,384,384) [0,1]；"
-                           "只计模型 forward（PT torch.no_grad / ORT session.run），不含 numpy 转换与预处理",
+                           "只计模型 forward（PT torch.no_grad / ORT session.run），不含 numpy 转换与预处理；"
+                           "同一 batch 的输入跨线程复用（同一份张量）",
+        "quick": bool(quick),
     }, "yolo": {"imgsz": {}, "threads": list(threads_list)},
        "birdtrace": {"threads": list(threads_list), "batches_by_threads": {str(k): v for k, v in BT_BATCHES.items()},
                      "input": [None, 3, 384, 384], "configs": []},
@@ -836,24 +846,24 @@ def run_latency(threads_list=BENCH_THREADS, quick=False):
         torch.set_num_threads(T)
         print("[latency] YOLO threads=%d" % T, flush=True)
         oy = onnx_models.YoloOnnx(threads=T)
-        for imgsz in (1280, 640):
+        for imgsz in ((1280,) if quick else (1280, 640)):
             boxed, _r0, _p0 = onnx_models.letterbox(img, (imgsz, imgsz), auto=True, stride=32)
             blob = np.ascontiguousarray(boxed[:, :, ::-1].transpose(2, 0, 1)[None]).astype(np.float32) / 255.0
             bt_t = torch.from_numpy(blob)
 
-            def pt_fwd():
+            def pt_fwd(bt_t=bt_t):
                 # 用 predictor 的 AutoBackend（fused + channels_last，与 predict 同一份模型）；
                 # y_pt.model 是另一份未转换的 torch 副本，会慢 ~1.7x（实测见 P1 报告）
                 with torch.inference_mode():
                     return y_pt.predictor.model(bt_t)
 
-            def pt_stage():
+            def pt_stage(img=img, imgsz=imgsz):
                 return y_pt.predict(img, imgsz=imgsz, conf=0.30, verbose=False, device="cpu")
 
-            def ort_fwd():
+            def ort_fwd(oy=oy, blob=blob):
                 return oy.session.run([oy.output_name], {oy.input_name: blob})[0]
 
-            def ort_stage():
+            def ort_stage(oy=oy, img=img, imgsz=imgsz):
                 return oy.detect(img, imgsz=imgsz, conf=0.30)
 
             shape = [1, 3, int(blob.shape[2]), int(blob.shape[3])]
@@ -875,20 +885,29 @@ def run_latency(threads_list=BENCH_THREADS, quick=False):
         gc.collect()
 
     # ---- BirdTrace / TOPIQ ----
+    # 同一 batch 的输入在 T 循环外生成并复用（旧实现每个线程档重新抽随机数，
+    # 线程对比其实跑的是不同张量）；--quick 只跑 batch=1。
+    def _batches(T):
+        bs = list(BT_BATCHES.get(T, [1]))
+        return bs[:1] if quick else bs
+
     torch.manual_seed(1234)
+    _all_bs = sorted({B for T in threads_list for B in _batches(T)})
+    bt_inputs = {B: torch.randn(B, 3, 384, 384) for B in _all_bs}
+    tq_inputs = {B: torch.rand(B, 3, 384, 384) for B in _all_bs}
     for T in threads_list:
         torch.set_num_threads(T)
         print("[latency] BirdTrace threads=%d" % T, flush=True)
         ob = onnx_models.BirdTraceOnnx(threads=T)
-        for B in BT_BATCHES[T]:
-            x = torch.randn(B, 3, 384, 384)
+        for B in _batches(T):
+            x = bt_inputs[B]
             xn = x.contiguous().numpy()
 
-            def bt_pt():
+            def bt_pt(x=x):
                 with torch.no_grad():
                     return bt_model(x)
 
-            def bt_ort():
+            def bt_ort(ob=ob, xn=xn):
                 return ob.session.run([ob.output_name], {ob.input_name: xn})[0]
 
             a = _bench(bt_pt); b = _bench(bt_ort)
@@ -905,16 +924,16 @@ def run_latency(threads_list=BENCH_THREADS, quick=False):
 
         print("[latency] TOPIQ threads=%d" % T, flush=True)
         ot = onnx_models.TopiqOnnx(threads=T)
-        for B in BT_BATCHES[T]:
+        for B in _batches(T):
             # TOPIQ 输入是 [0,1]，与 topiq_score.score_one 一致
-            x = torch.rand(B, 3, 384, 384)
+            x = tq_inputs[B]
             xn = x.contiguous().numpy()
 
-            def tq_pt():
+            def tq_pt(x=x):
                 with torch.no_grad():
                     return tq_model(x, return_mos=True)
 
-            def tq_ort():
+            def tq_ort(ot=ot, xn=xn):
                 return ot.session.run([ot.output_name], {ot.input_name: xn})[0]
 
             a = _bench(tq_pt); b = _bench(tq_ort)
@@ -944,7 +963,8 @@ def main():
     ap.add_argument("--n", type=int, default=PARITY_N)
     ap.add_argument("--seed", type=int, default=PARITY_SEED)
     ap.add_argument("--threads", type=int, default=6)
-    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--quick", action="store_true",
+                    help="latency 快跑：只跑 threads=6、YOLO 1280、BT/TOPIQ batch=1")
     a = ap.parse_args()
 
     data = {}
@@ -970,10 +990,15 @@ def main():
         if a.section in ("all", "parity"):
             print("[main] ===== parity section =====", flush=True)
             p, e2e, _ = collect_parity(n=a.n, seed=a.seed, threads=a.threads)
+            # 精度段的交替计时只作参考，另存到 parity.e2e_inline；不能覆盖 --section e2e
+            # 产出的专用干净结果（旧实现每次补跑 parity 都会悄悄把它替换掉）。
+            if isinstance(p, dict):
+                p["e2e_inline"] = e2e
             data["parity"] = p
-            if data.get("latency") is None:
+            if not isinstance(data.get("latency"), dict):
                 data["latency"] = {}
-            data["latency"]["end_to_end"] = e2e
+            if data["latency"].get("end_to_end") is None:
+                data["latency"]["end_to_end"] = e2e
             _save(a.out, data)
             print("[main] parity saved -> %s" % a.out, flush=True)
             del p, e2e
@@ -981,7 +1006,8 @@ def main():
         if a.section in ("all", "latency"):
             print("[main] ===== latency section =====", flush=True)
             lat = run_latency(quick=a.quick)
-            old_e2e = (data.get("latency") or {}).get("end_to_end")
+            old_lat = data.get("latency") if isinstance(data.get("latency"), dict) else {}
+            old_e2e = old_lat.get("end_to_end")
             if old_e2e is not None:
                 lat["end_to_end"] = old_e2e
             data["latency"] = lat

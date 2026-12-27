@@ -39,26 +39,58 @@ def _ov():
     return ov
 
 
+def _ir_source_sig(onnx):
+    """IR 缓存签名：源 ONNX 的 mtime/size（重新导出/换权重后必须失效）。"""
+    st = os.stat(onnx)
+    return {"source": os.path.basename(onnx), "mtime_ns": int(st.st_mtime_ns),
+            "size": int(st.st_size)}
+
+
+def _ir_cache_valid(onnx, xml):
+    """xml/.bin 与 <xml>.src.json 都在，且 sidecar 的 mtime/size 与当前 ONNX 一致。"""
+    binp = xml[:-4] + ".bin"
+    sidecar = xml + ".src.json"
+    if not (os.path.isfile(xml) and os.path.isfile(binp) and os.path.isfile(sidecar)):
+        return False
+    try:
+        with open(sidecar, "r", encoding="utf-8") as f:
+            old = json.load(f)
+        sig = _ir_source_sig(onnx)
+    except (OSError, ValueError):
+        return False
+    return old.get("mtime_ns") == sig["mtime_ns"] and old.get("size") == sig["size"]
+
+
 def build_ir(force=False):
-    """读取 ONNX 并写 IR（fp32）。返回元数据。"""
+    """读取 ONNX 并写 IR（fp32）。返回元数据。
+
+    缓存以 <xml>.src.json 记录源 ONNX 的 mtime/size；ONNX 重新导出后自动重建 IR
+    （旧版只看 .xml/.bin 是否存在，会静默用旧模型跑 parity/latency）。
+    """
     ov = _ov()
     core = ov.Core()
     os.makedirs(IR_DIR, exist_ok=True)
     meta = {}
     for key, onnx in ART.items():
         xml = IR_XML[key]
-        if os.path.isfile(xml) and os.path.isfile(xml[:-4] + ".bin") and not force:
-            meta[key] = {"xml": xml, "cached": True}
+        sig = _ir_source_sig(onnx)
+        if not force and _ir_cache_valid(onnx, xml):
+            meta[key] = {"xml": xml, "cached": True, "source": sig}
         else:
             t0 = time.time()
             model = core.read_model(onnx)
             ov.save_model(model, xml, compress_to_fp16=False)
+            sidecar = xml + ".src.json"
+            with open(sidecar + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(sig, f)
+            os.replace(sidecar + ".tmp", sidecar)
             meta[key] = {"xml": xml, "cached": False,
                          "seconds": round(time.time() - t0, 2),
                          "inputs": [[i.get_any_name(), [str(d) for d in i.get_partial_shape()]]
                                     for i in model.inputs],
                          "outputs": [[o.get_any_name(), [str(d) for d in o.get_partial_shape()]]
-                                     for o in model.outputs]}
+                                     for o in model.outputs],
+                         "source": sig}
         meta[key]["xml_bytes"] = os.path.getsize(xml)
         b = xml[:-4] + ".bin"
         meta[key]["bin_bytes"] = os.path.getsize(b) if os.path.isfile(b) else 0
@@ -146,46 +178,47 @@ def collect_ov_parity(n=40, seed=20261227, threads=6):
         if len(sample_ids) >= n:
             break
         r = getrow(pid)
-        dl, img = B._perf(lambda: birddb.load_preview(r["path"], r["ext"]))
+        dl, img = B._perf(lambda r=r: birddb.load_preview(r["path"], r["ext"]))
         if img is None or not getattr(img, "size", 0):
             continue
-        df, frame = B._perf(lambda: species_bt.make_frame(r, 0.40, lambda _p, _e, _i=img: _i))
+        df, frame = B._perf(lambda r=r, img=img: species_bt.make_frame(
+            r, 0.40, lambda _p, _e, _i=img: _i))
         if frame is None:
             continue
-        dc, (pil, _e) = B._perf(lambda: topiq_score.crop_for_topiq(r))
+        dc, (pil, _e) = B._perf(lambda r=r: topiq_score.crop_for_topiq(r))
         if pil is None:
             continue
 
-        tp, pt1280 = B._perf(lambda: B._pt_yolo(y1280, img, 1280, 0.30))
+        tp, pt1280 = B._perf(lambda img=img: B._pt_yolo(y1280, img, 1280, 0.30))
 
         def ov_yolo(img_, imgsz_):
             blob_, lb_ = onnx_models.preprocess_yolo(img_, imgsz_, rect=True)
             raw_ = ov_run(y_comp, blob_)
             return onnx_models.decode_yolo_output(raw_, lb_, img_.shape[:2], conf=0.30)
 
-        to, ov1280 = B._perf(lambda: ov_yolo(img, 1280))
-        _, pt640 = B._perf(lambda: B._pt_yolo(y640, img, 640, 0.30))
-        _, ov640 = B._perf(lambda: ov_yolo(img, 640))
+        to, ov1280 = B._perf(lambda img=img: ov_yolo(img, 1280))
+        _, pt640 = B._perf(lambda img=img: B._pt_yolo(y640, img, 640, 0.30))
+        _, ov640 = B._perf(lambda img=img: ov_yolo(img, 640))
         B._yolo_acc_add(accs["yolo_1280"], pt1280, ov1280, img.shape, birddb.plausible)
         B._yolo_acc_add(accs["yolo_640"], pt640, ov640, img.shape, birddb.plausible)
 
         arr = np.asarray(frame)
         x = arr.astype(np.float32) / 255.0
         t1 = (torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))[None] - mean) / std
-        tbp, lpt = B._perf(lambda: bt_model(t1))
-        tbo, lov = B._perf(lambda: ov_run(bt_comp, t1.numpy()))
+        tbp, lpt = B._perf(lambda t1=t1: bt_model(t1))
+        tbo, lov = B._perf(lambda t1=t1: ov_run(bt_comp, t1.numpy()))
         lpt = lpt.detach().float().cpu().numpy()[0]
         lov = np.asarray(lov, dtype=np.float32)[0]
         bt_pt_single.append(lpt); bt_ov_single.append(lov)
 
-        ttp, spt = B._perf(lambda: topiq_score.score_one(tq_model, torch, pil))
+        ttp, spt = B._perf(lambda pil=pil: topiq_score.score_one(tq_model, torch, pil))
 
         def ov_topiq(pil_):
             a = np.asarray(pil_).astype(np.float32) / 255.0
             return float(np.asarray(ov_run(
                 tq_comp, np.ascontiguousarray(a.transpose(2, 0, 1)[None]))).reshape(-1)[0])
 
-        tto, sov = B._perf(lambda: ov_topiq(pil))
+        tto, sov = B._perf(lambda pil=pil: ov_topiq(pil))
         tq_pt.append(float(spt)); tq_ov.append(float(sov))
         frames_u8.append(arr); tq_pil_u8.append(np.asarray(pil)); sample_ids.append(pid)
         for k, v in (("load_preview_ms", dl), ("make_frame_ms", df), ("topiq_crop_ms", dc),
@@ -277,10 +310,10 @@ def run_ov_latency(threads_list=(1, 3, 6)):
         for imgsz in (1280, 640):
             blob, lb = onnx_models.preprocess_yolo(img, imgsz, rect=True)
 
-            def fwd():
+            def fwd(comp=comp, blob=blob):
                 return ov_run(comp, blob)
 
-            def stage():
+            def stage(comp=comp, img=img, imgsz=imgsz):
                 b, l = onnx_models.preprocess_yolo(img, imgsz, rect=True)
                 raw = ov_run(comp, b)
                 return onnx_models.decode_yolo_output(raw, l, img.shape[:2], conf=0.30)
@@ -292,14 +325,14 @@ def run_ov_latency(threads_list=(1, 3, 6)):
             print("  imgsz=%d T=%d fwd=%.1fms stage=%.1fms" % (imgsz, T, rf["median_ms"], rs["median_ms"]), flush=True)
         del comp; gc.collect()
 
-    torch.manual_seed(1234)
     for T in threads_list:
+        torch.manual_seed(1234)  # 每个线程档从同一随机序列开始 → 同一 batch 输入一致
         print("[ov latency] BirdTrace/TOPIQ threads=%d" % T, flush=True)
         t0 = time.time(); cb = compile_cpu(core, IR_XML["birdtrace"], T)
         out.setdefault("compile_seconds", {})["birdtrace_threads_%d" % T] = round(time.time() - t0, 2)
         for Bs in B.BT_BATCHES[T]:
             x = torch.randn(Bs, 3, 384, 384); xn = x.contiguous().numpy()
-            rf = B._bench(lambda: ov_run(cb, xn))
+            rf = B._bench(lambda cb=cb, xn=xn: ov_run(cb, xn))
             out["birdtrace"]["configs"].append({
                 "threads": T, "batch": Bs, "input_shape": [Bs, 3, 384, 384], "ov": rf,
                 "median_ms": rf["median_ms"], "per_item_ms": B._r(rf["median_ms"] / Bs, 3)})
@@ -310,7 +343,7 @@ def run_ov_latency(threads_list=(1, 3, 6)):
         out.setdefault("compile_seconds", {})["topiq_threads_%d" % T] = round(time.time() - t0, 2)
         for Bs in B.BT_BATCHES[T]:
             x = torch.rand(Bs, 3, 384, 384); xn = x.contiguous().numpy()
-            rf = B._bench(lambda: ov_run(ct, xn))
+            rf = B._bench(lambda ct=ct, xn=xn: ov_run(ct, xn))
             out["topiq"]["configs"].append({
                 "threads": T, "batch": Bs, "input_shape": [Bs, 3, 384, 384], "ov": rf,
                 "median_ms": rf["median_ms"], "per_item_ms": B._r(rf["median_ms"] / Bs, 3)})

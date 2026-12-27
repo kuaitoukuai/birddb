@@ -45,8 +45,16 @@ from datetime import datetime
 
 sys.stdout.reconfigure(encoding='utf-8')
 HERE = os.path.dirname(os.path.abspath(__file__))
-DB = os.path.join(HERE, "鸟片库.db")
+DEFAULT_DB = os.path.join(HERE, "鸟片库.db")
+DB = DEFAULT_DB
 PY = sys.executable
+
+# 子脚本都支持 --db，且必须放在脚本名之后、子命令/业务参数之前。
+DB_SUPPORTED_SCRIPTS = {
+    "birddb.py", "species_bt.py", "species_373.py", "ensemble_species.py",
+    "birdpose.py", "ai_arbitrate.py", "ai_extra.py", "ai_extra2.py",
+    "aesthetic_norm.py", "knowledge_build.py", "final_score.py",
+}
 
 
 # 每步： (键, 层级, 说明, 命令模板, 完成判据SQL)
@@ -56,7 +64,7 @@ STEPS = [
 
     ("process", "L1", "YOLO 检测 + 质量",
      ["birddb.py", "process", "--jobs", "{jobs}"],
-     "SELECT COUNT(*) FROM photos WHERE status='pending'"),
+     "SELECT COUNT(*) FROM photos WHERE status IN ('pending','failed')"),
 
     ("group", "L2", "连拍分组",
      ["birddb.py", "group"], None),
@@ -101,16 +109,13 @@ STEPS = [
     ("aesthetic_norm", "L6", "AI 美学分归一化（全库/组内百分位）",
      ["aesthetic_norm.py"],
      "SELECT COUNT(*) FROM photos WHERE online=1 AND status='bird' AND ai_aesthetic IS NOT NULL "
-     "AND (ai_aes_norm IS NULL OR ai_aes_in_group IS NULL)"),
+     "AND (ai_aes_norm IS NULL OR (group_id IS NOT NULL AND ai_aes_in_group IS NULL))"),
     ("knowledge", "L7", "知识库沉淀",
      ["knowledge_build.py", "--export-csv"], None),
     ("final_score", "L7", "后置综合评分 v2（细项完成后）",
      ["final_score.py"],
-     "SELECT COUNT(*) FROM photos WHERE online=1 AND status='bird' "
-     "AND q_focus IS NOT NULL AND q_head IS NOT NULL AND topiq IS NOT NULL "
-     "AND ai_aesthetic IS NOT NULL AND ai_aes_norm IS NOT NULL AND ai_aes_in_group IS NOT NULL "
-     "AND pose_at IS NOT NULL AND ai_extra_at IS NOT NULL AND ai_extra2_at IS NOT NULL "
-     "AND score_final IS NULL"),
+     # 判据必须覆盖所有未评分在线有鸟：缺细项的照片不应被静默当成“已完成”。
+     "SELECT COUNT(*) FROM photos WHERE online=1 AND status='bird' AND score_final IS NULL"),
 ]
 
 # 只跑 AI 相关
@@ -120,18 +125,35 @@ AI_KEYS = {"ai_arbitrate", "ai_extra", "ai_extra2", "knowledge"}
 TRAD_KEYS = {"species_bt", "species_373", "ensemble", "birdpose"}
 
 
-def con():
-    c = sqlite3.connect(DB, timeout=60)
+def con(db=None):
+    c = sqlite3.connect(os.path.abspath(db or DB), timeout=60)
     c.row_factory = sqlite3.Row
     return c
 
 
-def pending_of(key, sql):
+def _resolve_db(a=None):
+    """调用方传入的库路径统一成绝对路径（子进程 cwd=HERE 时也指向同一库）。"""
+    raw = getattr(a, "db", None) if a is not None else None
+    return os.path.abspath(raw or DB)
+
+
+def _with_db(tokens, db):
+    """把 --db 放到脚本名之后、子命令/参数之前；未知脚本拒绝非默认库。"""
+    script, rest = tokens[0], list(tokens[1:])
+    if script in DB_SUPPORTED_SCRIPTS:
+        return [script, "--db", db] + rest
+    if os.path.normcase(os.path.abspath(db)) == os.path.normcase(os.path.abspath(DEFAULT_DB)):
+        return [script] + rest
+    raise ValueError("脚本 %s 不支持 --db，拒绝操作非默认数据库 %s" % (script, db))
+
+
+def pending_of(key, sql, db=None):
     """返回该步还剩多少未完成；None 表示无法判断"""
-    if not sql or not os.path.isfile(DB):
+    path = os.path.abspath(db or DB)
+    if not sql or not os.path.isfile(path):
         return None
     try:
-        c = con()
+        c = con(path)
         n = c.execute(sql).fetchone()[0]
         c.close()
         return n
@@ -142,21 +164,27 @@ def pending_of(key, sql):
 def build_cmd(step, a):
     key, layer, desc, tmpl, _ = step
     src = a.scan or "I:/DCIM"
-    cmd = [PY] + [t.format(src=src, jobs=a.jobs, ai_jobs=a.ai_jobs, samples=a.samples)
-                  for t in tmpl]
+    db = _resolve_db(a)
+    args = [t.format(src=src, jobs=a.jobs, ai_jobs=a.ai_jobs, samples=a.samples)
+            for t in tmpl]
+    cmd = [PY] + _with_db(args, db)
     if a.limit and key not in ("scan", "group", "score", "ensemble", "knowledge", "ai_arbitrate",
                                "aesthetic_norm", "final_score"):
         # 这些脚本支持 --limit
         cmd += ["--limit", str(a.limit)]
-    # 只重试失败项：把开关透传给支持它的 AI 脚本
-    if getattr(a, "retry_failed", False) and key in ("ai_arbitrate",):
-        cmd += ["--retry-failed"]
+    # 只重试失败项：birddb.py process 用 --retry；AI 裁决用 --retry-failed。
+    if getattr(a, "retry_failed", False):
+        if key == "ai_arbitrate":
+            cmd += ["--retry-failed"]
+        elif key == "process":
+            cmd += ["--retry"]
     return cmd
 
 
 def run_step(step, a):
     key, layer, desc, tmpl, sql = step
-    n = pending_of(key, sql)
+    db = _resolve_db(a)
+    n = pending_of(key, sql, db)
     if n == 0 and not a.force:
         print("  %-6s %-46s 已完成，跳过" % (layer, desc))
         return True, 0.0
@@ -179,9 +207,10 @@ def cmd_status(a):
     print("%-6s %-46s %s" % ("层级", "步骤", "剩余"))
     print("=" * 74)
     total_left = 0
+    db = _resolve_db(a)
     for step in STEPS:
         key, layer, desc, _t, sql = step
-        n = pending_of(key, sql)
+        n = pending_of(key, sql, db)
         if n is None:
             s = "—"
         elif n == 0:
@@ -198,11 +227,12 @@ def cmd_status(a):
 
 def cmd_failures(a):
     """看哪些项失败过（读 ai_failures 表）"""
-    if not os.path.isfile(DB):
+    db = _resolve_db(a)
+    if not os.path.isfile(db):
         print("数据库不存在")
         return
     try:
-        c = con()
+        c = con(db)
         c.execute("""CREATE TABLE IF NOT EXISTS ai_failures(
             id INTEGER PRIMARY KEY AUTOINCREMENT, photo_id INTEGER, group_id INTEGER,
             step TEXT, prompt_ver TEXT, model TEXT, err TEXT, attempts INTEGER,
@@ -274,8 +304,9 @@ def cmd_run(a):
 def main():
     # 公共参数抽出来，父解析器和子解析器各注册一份，
     # 这样既支持 `pipeline.py --dry-run run` 也支持 `pipeline.py run --dry-run`
+    global DB
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--db", default=DB)
+    common.add_argument("--db", default=DEFAULT_DB)
     common.add_argument("--jobs", type=int, default=6, help="YOLO 检测进程数")
     common.add_argument("--ai-jobs", type=int, default=8, help="AI 并发")
     common.add_argument("--samples", type=int, default=3, help="AI 裁决采样次数")
@@ -294,13 +325,15 @@ def main():
     p.add_argument("--from", dest="start", default="", help="从某步开始")
     p.add_argument("--only", default="", help="all 或 ai 或 model 或单步名")
     p.add_argument("--retry-failed", action="store_true",
-                   help="只重试历史上失败的项（读 ai_failures 表）")
+                   help="重试失败的 process 项与历史失败 AI 裁决组（读 ai_failures 表）")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("failures", help="看失败记录", parents=[common])
     p.set_defaults(func=cmd_failures)
 
     a = ap.parse_args()
+    DB = os.path.abspath(a.db)
+    a.db = DB
     a.func(a)
 
 

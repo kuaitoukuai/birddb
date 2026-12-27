@@ -132,15 +132,25 @@ def test_showcase_writes_image_report_and_json(tmp_path, monkeypatch):
     out = PE.showcase_photos(str(db), [1], out_dir=str(tmp_path / "p4_out"), sr="x4v3",
                               device="auto", kind="full", profile="none", denoise="off",
                               sr_max_input=0, tile=64, tile_pad=8, threads=2,
-                              compare=False, prefix="p4_test", verbose=False)
+                              compare=False, prefix="../p4_test", verbose=False)
     assert len(out["items"]) == 1
     it = out["items"][0]
     assert it["sr_device"] == "cpu" and it["sr_ms"] is not None
     assert it["width"] == 128 * 4 and it["height"] == 96 * 4
     assert os.path.isfile(it["out_path"]) and os.path.isfile(it["sheet"])
     assert os.path.isfile(out["report"]) and os.path.isfile(out["json"])
+    # prefix 里的 ../ 被清洗：所有新产物仍在 out_dir 内
+    from pathlib import Path
+    p4out = (tmp_path / "p4_out").resolve()
+    assert Path(out["report"]).parent == p4out
+    assert Path(out["json"]).parent == p4out
+    assert Path(it["sheet"]).parent == p4out
     report = open(out["report"], encoding="utf-8").read()
     assert "重点片" in report and os.path.basename(it["sheet"]) in report and "幻觉" in report
+    # 表格里的成片链接必须是有效文件（旧版只写 basename，链接是断的）
+    import re as _re
+    links = _re.findall(r"\[JPG\]\(<([^>]+)>\)", report)
+    assert links and os.path.isfile(links[0]) and links[0].lower().endswith(".jpg")
     im = Image.open(it["sheet"])
     assert im.width > 1200 and im.height > 500  # 上排整图 + 下排 1:1 细节
     # 非破坏：原文件字节不变；enhancements 有 x4v3 与 none 两条，photos 未动
@@ -149,6 +159,25 @@ def test_showcase_writes_image_report_and_json(tmp_path, monkeypatch):
     assert con.execute("SELECT COUNT(*) FROM enhancements").fetchone()[0] == 2
     assert con.execute("SELECT score,species_ai2 FROM photos WHERE id=1").fetchone() == (82.0, "玩具池鹭")
     con.close()
+
+
+def test_safe_prefix_strips_separators_and_traversal():
+    for bad in ("../x", "..\\x", "a/b", "a:b", "  ..  "):
+        s = PE._safe_prefix(bad, default="d")
+        assert s and "/" not in s and "\\" not in s and not s.startswith(".")
+    assert PE._safe_prefix("", default="d") == "d"
+    assert PE._safe_prefix("ok_name-1", default="d") == "ok_name-1"
+
+
+def test_superres_bench_rejects_foreign_photo_without_patches(tmp_path, monkeypatch):
+    """默认 patches 只适用于 21276；换 photo-id 没给 patches-json 必须报错（防静默错 ROI）。"""
+    import superres_bench as SB
+    monkeypatch.setattr(sys, "argv", ["superres_bench.py", "--photo-id", "123",
+                                      "--out-dir", str(tmp_path / "bench")])
+    with pytest.raises(SystemExit) as ei:
+        SB.main()
+    assert ei.value.code == 2
+    assert SB.DEFAULT_PHOTO_ID == 21276
 
 
 def test_pick_detail_xy_selects_textured_window():

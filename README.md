@@ -9,6 +9,7 @@
 > **🚀 增强与加速：[`增强与加速_20261227.md`](增强与加速_20261227.md)**（v3.6.0 → v3.7.0：保真后期、Real-ESRGAN 4x、纯 Rust 读库、API 提速、基准与备选方案）
 > **🧮 综合评分后置：[`综合评分后置_20261227.md`](综合评分后置_20261227.md)**（v3.8.0：旧 `score` 只是 L2 早期技术分；新 `score_final` 在鸟眼/姿态/美学/TOPIQ 等全部细项后计算，六维透明拆解）
 > **⚙️ P1–P4 落地：[`P1-P4落地报告_20261228.md`](P1-P4落地报告_20261228.md)**（v3.9.0：ONNX Runtime/OpenVINO 对拍、Rust 原生 group/score、RawTherapee 真 RAW A/B、GPU/showcase/x4plus/SwinIR/SPAN 对照）
+> **🛡 全面审计与极限加速：[`审计与性能_20261228.md`](审计与性能_20261228.md)**（v3.10.0：修 20+ 真 Bug；主列表 SQL 106×、磁盘预热首请求 meta 2.83s→~1ms、扫描 80.8s→0.85s 遍历；诚实说明哪些路径不可能 100×）
 
 把「选鸟片」从一次性脚本变成**可累积的资产**：每张照片只分析一次，之后所有筛选、导出、统计都走数据库。
 
@@ -23,10 +24,11 @@
 - **v3.7.0 新增纯 Rust 只读核心 `birddb-rs 0.2.0`**：不启动 Python，直接读 Windows 自带的 `winsqlite3.dll`；看板的元数据/报表/统计/物种/时间表冷查询提速 4–7 倍，热缓存约 1 ms（Flask test client 内；真实 HTTP 约 3–27 ms）
 - **v3.8.0 综合评分后置**：旧 `score` 是 L2 早期技术分（只含对焦/占比/检测置信/曝光）；真正的综合分 `score_final` 在鸟眼/姿态/美学/光线/构图/TOPIQ/物种可信度等全部完成后计算（六维权重透明可调）；看板默认按 v2 排序/筛选/展示拆解，旧分原值保留
 - **v3.9.0 P1–P4 落地**：① YOLO/BirdTrace/TOPIQ 可选 `--onnx`（ORT；OpenVINO 实验更快，默认 PT 不变）；② `birddb-rs 0.3.0` 原生写回 `group`/`score`，`birddb.py` `--engine auto` 自动派发（golden 全库 0 差异）；③ RawTherapee 5.13 真 RAW 开发包装 + 12 张 A/B；④ x4plus 支持 `--device auto|cpu|cuda` 与 `showcase` 精选流程，完成 SwinIR-M/SPAN CPU 实测对照（默认仍 x4v3）
+- **v3.10.0 全面审计 + 极限加速**：修 fresh-init 缺列、scan 源变污染旧标注/评分、pipeline `--db` 未生效、组内美学并列全员 100、旧 score_final 残留、清除标注不删/覆盖人工物种、label 同名写错、EXIF `--force` 不覆盖、看板口径混用、默认首屏空列表等 20+ 真 Bug；新增主列表复合索引 `(online,status,score_final DESC,score DESC,id)`（SQL 110→1.04ms=106×）、看板读模型落盘+启动预热（meta/report/stats/species/calendar CPU 0.4–1.1ms）、`/api/list` LRU、scan 改 `os.scandir` 并行（80.8s→0.85s 遍历≈95×，完整 scan 1.4s）、final_score 窄查询 2.2→0.77s
 
 ---
 
-## 常用命令速查（v3.9.0）
+## 常用命令速查（v3.10.0）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -35,7 +37,8 @@ cd "C:/Users/admin/Desktop/望远镜2026.10.10/鸟片库"
 # —— 日常 ——
 PYTHONIOENCODING=utf-8 "$PY" pipeline.py status      # 流水线断在哪
 PYTHONIOENCODING=utf-8 "$PY" pipeline.py run         # 跑（自动跳过已完成）
-PYTHONIOENCODING=utf-8 "$PY" viewer.py --port 8765   # 打开查看器
+PYTHONIOENCODING=utf-8 "$PY" viewer.py --port 8765   # 打开查看器（启动自动预载 _cache/viewer 磁盘缓存）
+PYTHONIOENCODING=utf-8 "$PY" viewer.py --warm-cache-only   # 批处理后只构建读模型缓存后退出
 
 # —— 导出与报告 ——
 PYTHONIOENCODING=utf-8 "$PY" export_best.py          # 每组最佳帧（282 张）
@@ -752,7 +755,7 @@ PYTHONIOENCODING=utf-8 "$PY" make_tool_report.py
 
 ## 版本管理
 
-**当前版本：`v3.9.0`（2026-12-28）· 数据库 schema：`v12`**
+**当前版本：`v3.10.0`（2026-12-28）· 数据库 schema：`v13`**
 
 ```bash
 PYTHONIOENCODING=utf-8 "$PY" birddb.py version
@@ -765,7 +768,7 @@ PYTHONIOENCODING=utf-8 "$PY" release.py check
 - 版本号定义在 `_version.py`，改版本只改这一个文件，其他脚本 import
 - 主版本＝形态变化（脚本→数据库 v1.0.0）；次版本＝新能力链；修订号＝小修/统计/文档
 - 数据库 schema 版本独立（`PRAGMA user_version`），与项目版本解耦；`connect()` 自动补列建表并写版本号
-- 当前仓库是 git（分支 master，tag 到 v3.9.0）；历史基线 v3.6.0 / v3.7.0 / v3.8.0 均可检出
+- 当前仓库是 git（分支 master，tag 到 v3.10.0）；历史基线 v3.6.0 / v3.7.0 / v3.8.0 / v3.9.0 均可检出
 
 **近期版本**（完整历史见 [`CHANGELOG.md`](CHANGELOG.md)）：
 
@@ -781,6 +784,7 @@ PYTHONIOENCODING=utf-8 "$PY" release.py check
 | **v3.7.0** | **12-27** | **非破坏性保真后期 + Real-ESRGAN 4x（直接 PyTorch 权重）；纯 Rust `birddb-rs 0.2.0` 原生读 SQLite；看板聚合缓存，API 冷查询快 4–7 倍；schema v11 补记 v10 + `enhancements` 表** |
 | **v3.8.0** | **12-27** | **综合评分后置：旧 `score` 保留为 L2 早期技术分；新增 `score_final` 六维透明拆解（清晰 25 / 鸟眼姿态 15 / 美学 25 / 技术曝光 10 / 主体 10 / 物种可信 15），全部 9,106 张有鸟重算；流水线加 `aesthetic_norm`+`final_score`；看板默认 v2 排序/筛选/拆解，schema v12** |
 | **v3.9.0** | **12-28** | **P1–P4 落地：ONNX Runtime 三模型可选后端（ORT 模型段约 1.19×，OpenVINO 更快仅实验）；纯 Rust 0.3.0 原生 group/score（golden 0 差异）+ Python auto 派发；RawTherapee 5.13 真 RAW 12 张 A/B；x4plus auto/cpu/cuda + showcase，SwinIR/SPAN 对照** |
+| **v3.10.0** | **12-28** | **全面 Bug 审计 + 极限加速：fresh init 全 schema、scan 源变退役旧记录、pipeline --db 传播、aesthetic 并列修正、score_final 失格清理、人工标注优先/清除、label 唯一定位、EXIF force、看板口径统一、首屏空列表修复；schema13 排名索引+磁盘缓存预热+LRU+并行扫描，主列表 SQL 106×/扫描遍历约95×/meta 热 0.8ms** |
 
 **发版**：改 `_version.py` → 升 `SCHEMA_VERSION`（若动表）→ 更新 `CHANGELOG.md` / `README.md` → `pytest` + `release.py check` → commit + `release.py tag`。
 

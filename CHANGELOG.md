@@ -1,11 +1,65 @@
 # 鸟片库 · 拍鸟照片整理流水线 —— 变更日志
 
-> 版本 v3.9.0 · 发布日期 2026-12-28 · 文档版本 v2.9
+> 版本 v3.10.0 · 发布日期 2026-12-28 · 文档版本 v3.0
 > 单一真相源：`_version.py`。改版本号只改那一个文件，本文同步更新。
 
 ---
 
 # 第一层 · 摘要（给人读）
+
+## v3.10.0 变更（2026-12-28）—— 全面 Bug 审计 + 极限加速（主列表 SQL 106× / 扫描遍历约 95×）
+
+### 一句话
+
+三路独立审计（核心/新增模块/性能）查实并修复 20+ 真 Bug（不只 lint）：空库 schema 缺列、scan 源文件变化后旧评分/旧标注套到新内容、pipeline/intake `--db` 失效、组内美学全员 100、`score_final` 失格残留、人工标注清除/覆盖、同名 label 写错、EXIF --force 不生效、看板指标口径混用、默认首屏空列表等；同时把高频派生读模型落盘并在启动预载，主列表加复合索引，scan 改 `os.scandir` 并行。**100× 只在可复用/重复读路径成立，推理/RAW/超分不吹牛。**
+
+### 一、核心数据 Bug 修复（audit-core + lead）
+
+- **fresh init 缺 29 列**：`cmd_init` 建基础表后二次 `connect()` 补齐全列；把此前散落在各脚本的 legacy species、ai_aes、dup、topiq、曝光体检列并入 `MIGRATE_COLS`，fresh schema 加生成列 `shot_date`；新库与生产 `table_xinfo(photos)` 154 列一致。`_has_shot_date` 改 `table_xinfo` 识别生成列。修复 `/api/list`、`/api/meta` 首屏 500。
+- **scan 源文件变化**：旧逻辑只置 pending，旧 score/species/AI/组/标签全留。改为**退役旧行**（`online=0,status='replaced'`，path 追加 `#replaced#id@ns`，旧 labels/tools 保留在旧 id，不污染新片），同路径新建 pending 行；旧组 AI 仲裁 `ok=0` 待重判。离线文件回归源路径会恢复 `online=1`。16 轮测试含真实审查复现。
+- **pipeline/intake `--db`**：所有查询/子进程显式传 `--db`（birddb 放在子命令前），未知脚本遇非默认库直接拒绝；绝不再“查备份库、写生产库”。
+- **aesthetic_norm 并列**：旧并列全给最高名次 → `ai_aes_in_group>=100` 高达 **7347/9106**。新 `ai_aes_norm` 用平均名次；`ai_aes_in_group` 按 `(ai_aesthetic,score_final,score,q_head,-id)` 唯一排名，每组最多一个 100。生产重算后 **1040 张=1040 个在线有鸟组**（原 7347）；`ai_aes_norm` 均值 50.0/max99.9。`final_score` 重算后均值 61.47（原63.07）、中位65.0、max91.3；美学维度均值55.13。
+- **final_score 失格清理 + 判据统一**：对在线有鸟但细项不全的行清空 `score_final/parts/ver/at`（--dry-run 不写），`--json` 增 `cleared`；`is_eligible` 统一资格，pipeline final_score 判据改 `score_final IS NULL`（不再漏未评分/缺细项）。
+- **人工标注（viewer）**：`/api/label` 清除发空物种→直接 DELETE；未传 species 保存 verdict 时保留原人工种。JS `setVerdict` 优先 `label_species`，清除发空；卡片/列表 `sp_show` 人工物种优先且不给模型假置信。
+- **birddb label 重名**：CSV 支持 `id`/`path` 唯一定位；仅有 `file` 且重名（9L5A0001.CR2 4 条）必须跳过并报候选，绝不 LIMIT 1 猜写。旧唯一名仍兼容。
+- **EXIF --force**：`_write_exif(overwrite=True)` 时新非空值覆盖旧值；默认只补缺失仍 COALESCE。修强制重读无法纠正错 EXIF。
+- **process failed/retry**：pipeline/intake 完成判据计入 pending+failed；pipeline `--retry-failed` 给 `birddb process` 传 `--retry`。
+- **big_image 裁切缓存键**：加 `box/W/H/processed_at`，重检测/改框后不再返回旧裁切。
+- **species 相册置信**：`AVG(pcol)` 跟随所选模型（arb/bt/373/ai/l14…），无 pcol 显示 NULL，不再永远平均 species_ai2_p。
+- **meta/report 口径统一**：物种/动作/七维/美学/在线有鸟数统一 `online=1 AND status='bird'`；report 的 n_extra/n_extra2 移入 bird 分支；groups=在线鸟组1040、arb_groups=在线有鸟已判物种组；`n_arb_grp` 同口径。UI 之前“有鸟11292 vs 可筛9106”矛盾修正。
+- **XLSX 说明硬编码**：`species_calendar.workbook_tips(data)` 从当前数据动态生成（12-24 等旧数字不再写死）。
+- **默认首屏空列表**：JS 启动不再无条件限定“最近两天”（库末条 12-24、今天 12-28 → 0 张）；默认展示全部在线有鸟按后置综合分排序。
+
+### 二、新增模块 Bug 修复（audit-new）
+
+- `raw_develop.py`：输出先写 `*.part.jpg`，成功且非空才 `os.replace`；失败/超时清 tmp；skip 需上次 manifest ok + config(quality/profile sha) 一致 + 文件大小/哈希匹配；输出名带配置指纹；DB/SQLite URI 用 `Path.as_uri()` 正确处理 `#/%`/空格。真 RawTherapee 冒烟 `--id 20214` 9.2s 成功，二次 manifest 命中 skipped。
+- `onnx_models.py`：多类 NMS 前 `cls*7680`，与 ultralytics 类感知一致（单类 bird 行为不变；多类合成回归已测）。
+- `onnx_benchmark.py`：parity 内联计时另存 `parity.e2e_inline`，不再覆盖 `--section e2e` 干净结果；`--quick` 真正生效；同 batch 跨线程复用同一随机输入；闭包 default 绑定，F821/B023 清零；路径含 #/% 安全。
+- `openvino_benchmark.py`：IR 缓存 sidecar 记录 ONNX mtime/size，ONNX 变则自动重编；`torch.manual_seed` 移入线程循环保证输入一致；闭包清理。
+- `superres_bench.py`：`--photo-id` 非 21276 且无 `--patches-json` 直接报错（避免静默错 ROI/覆盖）；prefix 清洗并带 photo id，标题不再写死 21276。
+- `rust_accel.py`：候选顺序 $BIRDDB_RS→仓库 target→admin；逐个探测 `birddb-rs version>=0.3.0`（否则试 help 含 group/score），旧 0.2.0 exe 自动被跳过并回退 Python；结果按 exe mtime/size 缓存。
+- `photo_enhance.py`：showcase 报告 JPG 链接改绝对有效路径；prefix 清洗防 `../`；`list_enhancements` 改 `mode=ro` 只读、无 DDL、表不存在返回 []（原 /api/detail 每次读写连建表 2.5ms）。
+- 测试新增：`tests/test_audit_fixes.py`（core 13项）、`tests/test_audit_v310.py`（lead 7项）、`tests/test_rust_accel.py`（4项），并扩充 raw/onnx/superres/enhance 测试。
+
+### 三、提速：100× 到底在哪里成立
+
+**改动**
+1. 复合索引 `idx_photos_online_status_final(online,status,score_final DESC,score DESC,id)`（schema v13；`birddb.connect` 自动建；`db_optimize` 登记）。主列表 `WHERE status='bird' AND online=1 ORDER BY score_final DESC,score DESC,id LIMIT 60` 的 SQLite 计划从“9106 行 + TEMP B-TREE”变索引顺序取前 60：**110.2ms→1.04ms ≈106×**，结果逐行一致；新库生产已建。
+2. `/api/list` 进程内 LRU（96 条 query，DB/WAL 签名失效）；API 完整冷响应 **134→14.95ms（~8.7×）**，重复热响应 **1.61ms（约 80× vs 旧 130ms）**；其余 ~10ms 是 60 行×80 字段 JSON 序列化/Flask。
+3. 读模型（meta/report/stats/species:arb/calendar）由 `_cache/viewer/*.json` 持久化，签名=DB+WAL mtime/size；启动仅预载磁盘（**4.9ms**，无盘缓存不阻塞 app.run，后台线程构建并热更新）；写库后 watcher 2s 内重建；`viewer.py --warm-cache-only` 可在批处理后提前生成。Flask test client 热：meta **0.77–1.13ms**、report **0.42ms**、stats **0.36ms**、species **0.53ms**、calendar **0.62ms**；实际 HTTP 重启后首请求（含端口/Flask）：meta **5.8ms**（v3.6 2830ms=`~488×`）、report 19.6ms（2.35s=`~120×`）、stats15.0ms、species15.7ms、calendar3.6ms。**元数据/报表/统计/物种/日历的内部处理相对 v3.6/v3.9 冷构建达 100× 量级；真实 HTTP 的 stats/species 被 ~10ms 协议开销占住，只有 14–60×。**
+4. `scan`：`os.scandir` 用目录枚举缓存元数据，消除旧 `getsize`+`stat` 双次网络往返；顶层目录 8 线程并行。同盘 16,396 文件：旧遍历 **80.8s** → 单线程1.95s（41×）→ 8线程 **0.854s（94.6×）**；完整 `birddb.py scan`（含 DB 读 2.1万行）**1.4s**（旧约80s→~55×）。并行仅用于 scan，不改变 DB 事务语义。
+5. `final_score` `SELECT *` 154 列→只取 25 个输入列：dry-run **2.17s→0.77s（2.8×）**，结果不变。
+6. 未新增模型加速：group 2.66×、score 2.19×、ONNX 模型段1.19×/OpenVINO最高2.2×、RAW 18s/张、x4plus 13–22s/4线程——这些是计算/模型物理下限，**不存在通用 100×**；声称全流程100×是不诚实的。
+
+### 四、验证/回滚
+
+- 审计/基准详报：[`审计与性能_20261228.md`](审计与性能_20261228.md)；原始证据 `ops_audit_1228/`。
+- 基线备份：`ops_audit_1228/鸟片库_before_v310.db`（80.4MB，schema12）。迁移后 `PRAGMA user_version=13, integrity_check=ok`；所有 9106 张 `score_final` 重算且有值；`ai_aes_in_group>=100`=1040 张。
+- 测试最终：pytest **96 passed + 3 skipped（共99项）**；`BIRDLIB_ONNX_PARITY=1` 时 3 个跳过项也通过（4 passed 含1个快速 parity，总99/99全过）；`cargo test --offline` **17 passed**；`release.py check` 发版后全绿；ruff `F821/B023/E9` 对新增/修改模块清零（余 portfolio_annotate 的立即调用闭包 B023 属旧代码提示，人工确认无晚绑定）。
+- UI：无头 Chrome 首屏默认加载 **9106 张**（原 0 张）、首卡 #15470=91、详情六维拆解无 console error；截图 `ops_audit_1228/ui_v310_initial.png`。
+- 回滚：停 viewer，恢复 `鸟片库_before_v310.db`（需重跑 aesthetic_norm/final_score）并 `git checkout v3.9.0`；纯读版本兼容。
+
+---
 
 ## v3.9.0 变更（2026-12-28）—— P1–P4 落地：ONNX/OpenVINO、Rust 原生 group/score、真 RAW、GPU/showcase 与超分对照
 
@@ -1376,6 +1430,7 @@ BirdTrace×2 + 373 融合    78.2%   +30.1  ★ 现在默认
 
 | 版本 | 日期 | 阶段 | 核心变化 | 当时的关键数字 |
 |---|---|---|---|---|
+| **v3.10.0** | 12-28 | **审计+极限加速** | 20+真Bug修复（fresh init/源变污染/评分并列/标注/pipeline --db/首屏空等）；schema13主列表索引+读模型磁盘预热+LRU+并行scan | 主列表SQL 106×；scan遍历95×；meta冷2.83s→HTTP5.8ms；96 pass+3skip |
 | **v3.9.0** | 12-28 | **P1–P4 落地** | ONNX Runtime 三模型（OpenVINO 实验）+ Rust 0.3.0 原生 group/score + RawTherapee 真 RAW + x4plus 设备/showcase/SwinIR/SPAN 对照 | ORT 模型段 1.19×；Rust group 2.66×/score 2.19× 全表 0 差异；RT 24× 慢但2种片收益；x4plus 19–22× 慢于 x4v3；62 pass+3 slow pass |
 | **v3.8.0** | 12-27 | **评分后置** | 旧 score 只是 L2 技术分；新增 final_score.py 六维后置综合分 score_final（旧分保留）；看板默认 v2 排序/筛选/拆解；pipeline 加 aesthetic_norm+final_score；schema v12 | 9106 张全算；中位 66.7；v2↔旧分 r=0.545；31 tests；UI E2E 通过 |
 | **v3.7.0** | 12-27 | **增强与加速** | 保真后期 + Real-ESRGAN 4x（成片表 v11、网页切换看原图/增强）；纯 Rust 原生 winsqlite3 CLI 2.0；看板聚合/缓存提速 4–7×；补记 v3.4 遗漏的 schema v10 | 8 成片/6 原片（2 张 SR）；API 冷 2.83→0.46 s、热 ~1 ms；Rust status 2.07×；26 tests |
@@ -1422,9 +1477,10 @@ v9  12-14 AI 生态属性 + 摄影美学
 v10 12-15 sha256/md5/phash/aperture/file_type/hash_at/exif_fixed_at（v3.4.0 实际已加列，误把版本留 9；v3.7.0 补记）
 v11 12-27 enhancements 非破坏性后期成片表（v3.7.0）
 v12 12-27 后置综合评分 v2：score_final / score_parts / score_final_ver / score_final_at + 索引（v3.8.0）
+v13 12-28 主列表复合排名索引 idx_photos_online_status_final(online,status,score_final DESC,score DESC,id)（v3.10.0；无新表）
 ```
 
-当前实际 `PRAGMA user_version = 12`，与 `_version.py`、`release.py check` 一致。
+当前实际 `PRAGMA user_version = 13`，与 `_version.py`、`release.py check` 一致。
 
 ## 怎么查版本
 

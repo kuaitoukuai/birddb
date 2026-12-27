@@ -185,7 +185,9 @@ def _readonly_connect(db):
     if not db.is_file():
         raise UsageError(f"数据库不存在：{db}（--raw 模式可不依赖数据库）")
     try:
-        return sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        # as_uri() 会转义 '#'/'%'/'空格'；直接拼 "file:"+路径 时 '#' 会被当 fragment
+        # （静默打开错误/空的库），'%' 会被当转义序列。
+        return sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error as e:
         raise UsageError(f"无法只读打开数据库 {db}：{e}") from e
 
@@ -227,24 +229,30 @@ def _safe_stem(name, fallback="raw"):
     return s or fallback
 
 
-def output_filename(job, fmt="jpeg"):
-    """确定性的独立输出名；绝不沿用输入的 RAW 后缀。"""
+def output_filename(job, fmt="jpeg", quality=95, profile_sha256=""):
+    """确定性的独立输出名；绝不沿用输入的 RAW 后缀。
+
+    文件名带配置指纹（format + quality + profile sha256）：改 --quality/--profile 会产生新名字，
+    不会静默复用旧参数的成片（旧版 output_filename 只含 id+stem，换了 profile 也 skipped）。
+    """
     src = Path(job["source"])
     suffix = ".jpg" if fmt == "jpeg" else ".tif"
     stem = _safe_stem(src.stem)
+    cfg = hashlib.sha1(("%s|%d|%s" % (fmt, int(quality), profile_sha256 or "")).encode("utf-8")).hexdigest()[:8]
     if job.get("photo_id") is not None:
-        return f"{int(job['photo_id'])}_{stem}_rt{suffix}"
+        return f"{int(job['photo_id'])}_{stem}_rt_{cfg}{suffix}"
     h = hashlib.sha1(_path_key(src).encode("utf-8")).hexdigest()[:8]
-    return f"{stem}_{h}_rt{suffix}"
+    return f"{stem}_{h}_rt_{cfg}{suffix}"
 
 
 def resolve_jobs(ids=(), raws=(), all_raw=False, db=DEFAULT_DB, limit=None, out_dir=DEFAULT_OUT,
-                 fmt="jpeg"):
+                 fmt="jpeg", quality=95, profile_sha256=""):
     """按 --id/--ids（ids）、--raw、--all-raw 解析成带 out_path 的作业列表。
 
     - DB 一律 mode=ro，只 SELECT；没有 UPDATE/INSERT。
     - 同一源文件只留第一项；--limit 在去重后统一截断。
     - 每个 out_path 都落在 out_dir 内，并检查不会等于任何源 RAW。
+    - out 文件名含 (format, quality, profile sha256) 指纹，等于“输出缓存键”。
     """
     if fmt not in ("jpeg", "tiff16"):
         raise ValueError("fmt must be jpeg or tiff16")
@@ -315,7 +323,7 @@ def resolve_jobs(ids=(), raws=(), all_raw=False, db=DEFAULT_DB, limit=None, out_
     sources = {_path_key(j["source"]) for j in jobs}
     for job in jobs:
         job["out_dir"] = str(out)
-        job["output"] = str(out / output_filename(job, fmt))
+        job["output"] = str(out / output_filename(job, fmt, quality, profile_sha256))
         if _path_key(job["output"]) in sources:
             raise UsageError(f"输出路径与源 RAW 冲突，拒绝覆盖：{job['output']}")
         job["format"] = fmt
@@ -356,35 +364,94 @@ def _output_sidecar(output):
     return str(p) if p.is_file() else None
 
 
+def _cleanup_tmp(tmp):
+    """删掉失败/超时留下的临时输出与同名 pp3。"""
+    for p in (tmp, Path(str(tmp) + ".pp3")):
+        try:
+            if p.is_file():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _prior_ok_index(prior_manifest):
+    """{normcase(output): rec}，只看上次 manifest 里成功（或已确认 skipped）的记录。"""
+    idx = {}
+    if isinstance(prior_manifest, dict):
+        for rec in prior_manifest.get("jobs", []) or []:
+            if rec.get("status") in ("ok", "skipped") and rec.get("output"):
+                idx[_path_key(rec["output"])] = rec
+    return idx
+
+
+def _prior_record_valid(rec, out, config):
+    """只有“上次 manifest 成功 + 配置一致 + 文件大小/哈希仍对得上”才允许 skip。"""
+    if not isinstance(rec, dict) or rec.get("status") not in ("ok", "skipped"):
+        return False
+    if rec.get("config") != config:      # 旧 manifest 无 config → 视为无效，重新生成
+        return False
+    try:
+        st = out.stat()
+    except OSError:
+        return False
+    if st.st_size <= 0:
+        return False
+    if rec.get("bytes") is not None and int(rec["bytes"]) != st.st_size:
+        return False
+    want = rec.get("output_sha256")
+    if want and _sha256(out) != want:
+        return False
+    return True
+
+
 def run_jobs(jobs, exe, profile, *, quality=95, overwrite=False, timeout=300,
-             formatter=print, dry_run=False):
+             formatter=print, dry_run=False, profile_sha256=None, prior_manifest=None):
     """逐张调用 CLI。返回 (results, exit_code)；单张失败不吞异常，记录为 failed。
 
     非 dry-run 时这里不写 manifest；调用方在 main() 统一写 JSON。
     formatter 一般打印到 stderr（--json 模式下 stdout 留给 JSON）。
+
+    输出先写同目录临时文件（<stem>.part<ext>），返回码 0 且非空才 os.replace 到目标名；
+    失败/超时删临时文件。skip 只认上次 manifest 中 ok/skipped 且 config+大小/哈希匹配的记录；
+    没有有效记录的旧文件视为可疑残留，重新生成（即使没给 --overwrite）。
     """
+    if profile_sha256 is None:
+        profile_sha256 = _sha256(profile)
+    prior_ok = _prior_ok_index(prior_manifest)
     results = []
     for job in jobs:
         out = Path(job["output"])
+        fmt = job.get("format", "jpeg")
+        tmp = out.with_name(out.stem + ".part" + out.suffix)
+        config = {"format": fmt, "quality": int(quality),
+                  "profile_sha256": profile_sha256}
         rec = {
             "input_kind": job["input_kind"], "photo_id": job.get("photo_id"),
             "source": job["source"], "iso": job.get("iso"), "name": job.get("name"),
-            "output": str(out), "format": job.get("format", "jpeg"),
-            "status": "planned",
+            "output": str(out), "format": fmt,
+            "config": config, "status": "planned",
         }
-        cmd = build_command(exe, profile, job["source"], out, job.get("format", "jpeg"),
+        cmd = build_command(exe, profile, job["source"], tmp, fmt,
                             quality=quality, overwrite=overwrite)
         rec["command"] = cmd
+        rec["tmp_output"] = str(tmp)
         if dry_run:
             results.append(rec)
             formatter("[dry-run] #%s -> %s" % (job.get("photo_id") or Path(job["source"]).stem, out))
             continue
-        if out.exists() and not overwrite:
-            rec.update({"status": "skipped", "reason": "output_exists"})
-            results.append(rec)
-            formatter("[skip] 已存在，未覆盖：%s" % out)
-            continue
+        if not overwrite and out.is_file():
+            pr = prior_ok.get(_path_key(str(out)))
+            if _prior_record_valid(pr, out, config):
+                rec.update({"status": "skipped", "reason": "output_exists",
+                            "bytes": pr.get("bytes", out.stat().st_size),
+                            "output_sha256": pr.get("output_sha256") or _sha256(out),
+                            "pp3_sidecar": _output_sidecar(out)})
+                results.append(rec)
+                formatter("[skip] 已存在且校验通过，未覆盖：%s" % out)
+                continue
+            formatter("[stale] 已有输出但没有有效的成功记录/配置或大小变了，重新生成：%s" % out)
         out.parent.mkdir(parents=True, exist_ok=True)
+        _cleanup_tmp(tmp)  # 上次中断可能留下的 .part / .part.pp3
         t0 = time.perf_counter()
         try:
             cp = subprocess.run(cmd, capture_output=True, text=True,
@@ -394,7 +461,11 @@ def run_jobs(jobs, exe, profile, *, quality=95, overwrite=False, timeout=300,
             rec["returncode"] = cp.returncode
             rec["stdout_tail"] = _tail(cp.stdout)
             rec["stderr_tail"] = _tail(cp.stderr)
-            if cp.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+            if cp.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                os.replace(tmp, out)
+                tmp_side = Path(str(tmp) + ".pp3")
+                if tmp_side.is_file():
+                    os.replace(tmp_side, str(out) + ".pp3")
                 rec.update({
                     "status": "ok", "bytes": out.stat().st_size,
                     "output_sha256": _sha256(out),
@@ -403,15 +474,17 @@ def run_jobs(jobs, exe, profile, *, quality=95, overwrite=False, timeout=300,
                 formatter("[ok] #%s %.2fs -> %s" % (
                     job.get("photo_id") or Path(job["source"]).stem, elapsed, out))
             else:
+                _cleanup_tmp(tmp)
                 rec.update({
                     "status": "failed",
-                    "error": "RawTherapee 返回码 %s，输出存在=%s" % (
-                        cp.returncode, out.is_file()),
+                    "error": "RawTherapee 返回码 %s，临时输出有效=%s" % (
+                        cp.returncode, tmp.is_file()),
                 })
                 formatter("[fail] #%s 返回码=%s：%s" % (
                     job.get("photo_id") or Path(job["source"]).stem, cp.returncode,
                     _tail(cp.stderr, 500) or "无 stderr"))
         except subprocess.TimeoutExpired as e:
+            _cleanup_tmp(tmp)
             rec.update({
                 "status": "failed", "elapsed_seconds": round(time.perf_counter() - t0, 3),
                 "error": "RawTherapee 超时（--timeout %ss）" % timeout,
@@ -420,6 +493,7 @@ def run_jobs(jobs, exe, profile, *, quality=95, overwrite=False, timeout=300,
             })
             formatter("[fail] 超时 %ss：%s" % (timeout, out))
         except OSError as e:
+            _cleanup_tmp(tmp)
             rec.update({"status": "failed", "elapsed_seconds": round(time.perf_counter() - t0, 3),
                         "error": "无法启动 RawTherapee CLI：%s" % e})
             formatter("[fail] 无法启动 CLI：%s" % e)
@@ -489,7 +563,8 @@ def make_parser():
     ap.add_argument("--dry-run", action="store_true", help="只解析输入并打印命令，不启动 CLI、不创建目录/manifest")
     ap.add_argument("--json", dest="as_json", action="store_true", help="stdout 只输出机器可读 JSON manifest")
     ap.add_argument("--manifest", default=None, help="manifest 路径（默认 <out-dir>/raw_develop_manifest.json）")
-    ap.add_argument("--no-manifest", action="store_true", help="不写 manifest 文件")
+    ap.add_argument("--no-manifest", action="store_true",
+                    help="不写 manifest（同时没有成功记录可校验，已有输出会重新生成）")
     ap.add_argument("--log", default=None, help="另写一份纯文本运行日志（每行带时间）")
     return ap
 
@@ -513,11 +588,22 @@ def main(argv=None):
     try:
         exe, exe_source = resolve_exe(args.exe)
         profile = resolve_profile(exe, args.profile)
+        profile_sha256 = _sha256(profile)
         jobs = resolve_jobs(ids=ids, raws=args.raw or [], all_raw=args.all_raw,
-                            db=args.db, limit=args.limit, out_dir=args.out_dir, fmt=args.format)
+                            db=args.db, limit=args.limit, out_dir=args.out_dir, fmt=args.format,
+                            quality=args.quality, profile_sha256=profile_sha256)
         out_dir = Path(args.out_dir).expanduser().resolve()
         if not args.dry_run and out_dir.exists() and not out_dir.is_dir():
             raise UsageError(f"--out-dir 不是目录：{out_dir}")
+        manifest_path = None if args.no_manifest else (
+            Path(args.manifest).expanduser() if args.manifest else out_dir / MANIFEST_NAME)
+        prior_manifest = None
+        if manifest_path is not None and not args.dry_run and manifest_path.is_file():
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as fp:
+                    prior_manifest = json.load(fp)
+            except (OSError, ValueError):
+                prior_manifest = None
         # --dry-run 也绝不启动 CLI（包括 -v 探测），只做静态依赖/输入校验。
         tool_version = None if args.dry_run else get_tool_version(exe)
         log_lines = []
@@ -528,12 +614,14 @@ def main(argv=None):
         if args.dry_run:
             results, rc = run_jobs(jobs, exe, profile, quality=args.quality,
                                    overwrite=args.overwrite, timeout=args.timeout,
-                                   formatter=emit, dry_run=True)
+                                   formatter=emit, dry_run=True, profile_sha256=profile_sha256,
+                                   prior_manifest=prior_manifest)
         else:
             out_dir.mkdir(parents=True, exist_ok=True)
             results, rc = run_jobs(jobs, exe, profile, quality=args.quality,
                                    overwrite=args.overwrite, timeout=args.timeout,
-                                   formatter=emit, dry_run=False)
+                                   formatter=emit, dry_run=False, profile_sha256=profile_sha256,
+                                   prior_manifest=prior_manifest)
         manifest = {
             "schema": 1, "engine": "rawtherapee-cli", "started_at": started_at,
             "finished_at": _now(), "elapsed_ms": int((time.perf_counter() - started) * 1000),
@@ -541,13 +629,13 @@ def main(argv=None):
             "executable": str(exe), "executable_source": exe_source,
             "executable_sha256": _sha256(exe) if exe.is_file() else None,
             "tool_version": tool_version,
-            "profile": str(profile), "profile_sha256": _sha256(profile),
+            "profile": str(profile), "profile_sha256": profile_sha256,
             "settings": {
                 "format": args.format, "quality": args.quality, "overwrite": bool(args.overwrite),
                 "timeout_seconds": args.timeout, "limit": args.limit,
                 "profile_default": DEFAULT_PROFILE_NAME,
                 "real_raw": True, "database_written": False,
-                "command_style": "-O out -p profile [-jQ -js3 | -tz -b16] [-Y] -c raw",
+                "command_style": "-O <out>.part<ext> -p profile [-jQ -js3 | -tz -b16] [-Y] -c raw",
             },
             "total": len(results), "ok": sum(r["status"] == "ok" for r in results),
             "skipped": sum(r["status"] == "skipped" for r in results),
@@ -564,9 +652,8 @@ def main(argv=None):
                     print("[dry-run] #%s: %s" % (r.get("photo_id") or Path(r["source"]).stem,
                                                 " ".join(r["command"])))
             return rc
-        if not args.no_manifest:
-            mp = Path(args.manifest).expanduser() if args.manifest else out_dir / MANIFEST_NAME
-            _write_json_atomic(mp, manifest)
+        if not args.no_manifest and manifest_path is not None:
+            _write_json_atomic(manifest_path, manifest)
         if args.log:
             emit("日志：%s" % args.log)
             _write_log(args.log, log_lines)
@@ -577,7 +664,7 @@ def main(argv=None):
                 manifest["ok"], manifest["skipped"], manifest["failed"],
                 manifest["elapsed_ms"] / 1000.0, out_dir))
             if not args.no_manifest:
-                print("manifest：%s" % (Path(args.manifest).expanduser() if args.manifest else out_dir / MANIFEST_NAME))
+                print("manifest：%s" % manifest_path)
         return rc
     except UsageError as e:
         print("错误：%s" % e, file=sys.stderr)

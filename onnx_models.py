@@ -177,7 +177,7 @@ def decode_yolo_output(out, lb_shape, orig_shape, conf=0.30, iou=0.7,
     """YOLO 检测头输出 (B,84,N) → [{'conf','cls','box'}]（原图像素坐标）。
 
     语义对齐 ultralytics.non_max_suppression(multi_label=False, classes=..., max_det=300, iou=0.7)：
-    argmax 单标签 → conf 阈值 → classes 过滤 → 按 conf 降序 → 贪心 NMS → scale_boxes 回原图。
+    argmax 单标签 → conf 阈值 → classes 过滤 → 按 conf 降序 → 按类偏移的贪心 NMS → scale_boxes 回原图。
     独立成函数是为了让 OpenVINO 等其它 runtime 复用同一份后处理（P1 可选实验）。
     """
     import numpy as np
@@ -203,8 +203,11 @@ def decode_yolo_output(out, lb_shape, orig_shape, conf=0.30, iou=0.7,
     xyxy[:, 3] = boxes_xywh[:, 1] + boxes_xywh[:, 3] / 2
     order = np.argsort(-confs, kind="stable")[:30000]
     xyxy, confs, cls_ids = xyxy[order], confs[order], cls_ids[order]
-    keep = _nms_xyxy(xyxy, confs, iou)
-    xyxy, confs, cls_ids = xyxy[keep[:max_det]], confs[keep[:max_det]], cls_ids[keep[:max_det]]
+    # ultralytics 的 NMS 是 class-aware：给每类的框加 cls*max_wh(7680) 的坐标偏移，
+    # 不同类的高 IoU 框互不抑制（只保留 bird 一类时结果与旧版完全一致）。
+    nms_boxes = xyxy + (cls_ids[:, None].astype(np.float32) * 7680.0)
+    keep = _nms_xyxy(nms_boxes, confs, iou)[:max_det]
+    xyxy, confs, cls_ids = xyxy[keep], confs[keep], cls_ids[keep]
     xyxy = scale_boxes(xyxy, lb_shape, orig_shape)
     return [{"conf": float(c), "cls": int(k), "box": [float(v) for v in b]}
             for b, c, k in zip(xyxy, confs, cls_ids)]

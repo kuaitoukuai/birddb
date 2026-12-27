@@ -7,15 +7,16 @@
     分布集中在 40-60（占 53%），高分端区分不出来 —— 想「挑封面」时没得挑。
 
 做法：
-    用**组内百分位**归一化到 0-100，而不是直接减均值除方差。
-    理由：拍鸟选片的真实需求是「在这一批里挑最好的几张」，
-    绝对分没有意义，相对排名才有意义。
+    全库用常规**平均名次百分位**归一化到 0-100（同分同名次），避免并列时把中低分
+    一律抬成最高名次。组内则用确定性排序取唯一名次：先按 ai_aesthetic，再用
+    score_final、score、q_head 依次打破并列，最后取较小 id 优先。这样每组最多
+    只有一张 100 分，重复运行/换机器结果一致；组内全同分也不会全都变成 100。
 
-    同时在组内再算一个「组内相对分」，用于同一连拍里挑最佳帧。
+    组内相对分用于 viewer 的「组内最佳帧」（ai_aes_in_group>=100）和每组挑一张封面。
 
 写库（新增两列，不改原始 ai_aesthetic）：
-    ai_aes_norm    全库百分位分 0-100（可直接排序挑封面）
-    ai_aes_in_group 组内百分位分 0-100（同一连拍里挑最佳帧）
+    ai_aes_norm    全库平均名次百分位 0-100（可直接排序挑封面）
+    ai_aes_in_group 组内确定性排名分 0-100（每组最多一张 100，可复现）
 
 用法：
     python aesthetic_norm.py
@@ -32,7 +33,7 @@ DB = os.path.join(HERE, "鸟片库.db")
 
 
 def pct_rank(vals):
-    """百分位排名 0-100（同值同名次，用平均名次）"""
+    """常规平均名次百分位 0-100（同值同名次，不再取并列组最高名次）。"""
     n = len(vals)
     if n == 0:
         return {}
@@ -40,19 +41,43 @@ def pct_rank(vals):
         return {vals[0][0]: 100.0}
     order = sorted(range(n), key=lambda i: vals[i][1])
     out = {}
-    # 同值分组给平均名次
     i = 0
     while i < n:
         j = i
         while j + 1 < n and vals[order[j + 1]][1] == vals[order[i]][1]:
             j += 1
-        # 同值组按该组最高名次计分：并列最高=100，符合“挑封面/最高分”语义；
-        # 原平均名次会让同组全同分只得 50，破坏 Top5% 选取。
-        p = j / (n - 1) * 100.0
+        avg_pos = (i + j) / 2.0
+        p = avg_pos / (n - 1) * 100.0
         for k in range(i, j + 1):
             out[vals[order[k]][0]] = round(p, 1)
         i = j + 1
     return out
+
+
+def _sort_num(v):
+    return float(v) if v is not None else float("-inf")
+
+
+def group_pct_rank(rows):
+    """组内确定性排名分 0-100：唯一名次，每组最多一张 100。
+
+    rows: dict/Row，至少含 id、ai_aesthetic、score_final、score、q_head。
+    升序键 (ai_aesthetic, score_final, score, q_head, -id)，最后一名=100；
+    因此同分时优先高 score_final/score/q_head，仍全同则较小 id 获胜。
+    """
+    n = len(rows)
+    if n == 0:
+        return {}
+    if n == 1:
+        return {rows[0]["id"]: 100.0}
+    ordered = sorted(rows, key=lambda r: (
+        _sort_num(r["ai_aesthetic"]),
+        _sort_num(r["score_final"]),
+        _sort_num(r["score"]),
+        _sort_num(r["q_head"]),
+        -int(r["id"]),
+    ))
+    return {r["id"]: round(k / (n - 1) * 100.0, 1) for k, r in enumerate(ordered)}
 
 
 def main():
@@ -70,7 +95,7 @@ def main():
     con.commit()
 
     rows = [dict(r) for r in con.execute("""
-        SELECT id, group_id, ai_aesthetic, score
+        SELECT id, group_id, ai_aesthetic, score, score_final, q_head
         FROM photos
         WHERE online=1 AND status='bird' AND ai_aesthetic IS NOT NULL""")]
     print("参与归一化 %d 张" % len(rows))
@@ -92,7 +117,7 @@ def main():
     gnorm = pct_rank(all_pairs)
     upd = [(gnorm[r["id"]], None, r["id"]) for r in rows]
 
-    # 2) 组内百分位
+    # 2) 组内确定性排名（同分用次级指标和 id 打破并列）
     from collections import defaultdict
     byg = defaultdict(list)
     for r in rows:
@@ -100,8 +125,7 @@ def main():
             byg[r["group_id"]].append(r)
     in_group = {}
     for gid, grp in byg.items():
-        pr = pct_rank([(x["id"], x["ai_aesthetic"]) for x in grp])
-        in_group.update(pr)
+        in_group.update(group_pct_rank(grp))
 
     upd = [(gnorm[r["id"]], in_group.get(r["id"]), r["id"]) for r in rows]
     con.executemany("UPDATE photos SET ai_aes_norm=?, ai_aes_in_group=? WHERE id=?", upd)
@@ -129,8 +153,9 @@ def main():
 
     print("\n=== 组内最佳帧（每组 ai_aes_in_group=100 的） ===")
     n_best = con.execute("""SELECT COUNT(*) FROM photos
-                            WHERE IFNULL(ai_aes_in_group,0)>=100""").fetchone()[0]
-    print("  %d 张（可直接作为每组的代表帧）" % n_best)
+                            WHERE online=1 AND status='bird' AND group_id IS NOT NULL
+                              AND ai_aesthetic IS NOT NULL AND ai_aes_in_group>=100""").fetchone()[0]
+    print("  %d 张（每组最多一张；可直接作为该组的代表帧）" % n_best)
     con.close()
 
 

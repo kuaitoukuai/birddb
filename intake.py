@@ -45,8 +45,16 @@ from datetime import datetime
 
 sys.stdout.reconfigure(encoding='utf-8')
 HERE = os.path.dirname(os.path.abspath(__file__))
-DB = os.path.join(HERE, "鸟片库.db")
+DEFAULT_DB = os.path.join(HERE, "鸟片库.db")
+DB = DEFAULT_DB
 PY = sys.executable
+
+# 子脚本都支持 --db，且必须放在脚本名之后、子命令/业务参数之前。
+DB_SUPPORTED_SCRIPTS = {
+    "birddb.py", "exif_fill.py", "hash_fill.py", "species_bt.py",
+    "species_373.py", "ensemble_species.py", "birdpose.py",
+    "quality_scan.py", "topiq_score.py",
+}
 
 I_ROOT = r"I:\DCIM"
 Z_ROOT = r"Z:\罗-97.3 GB\照片"
@@ -57,7 +65,7 @@ STEPS = [
      ["birddb.py", "scan", "{src}", "--recursive"], None),
     ("process", "YOLO 检测有没有鸟 + 质量",
      ["birddb.py", "process", "--jobs", "{jobs}"],
-     "SELECT COUNT(*) FROM photos WHERE status='pending'"),
+     "SELECT COUNT(*) FROM photos WHERE status IN ('pending','failed')"),
     ("exif", "补焦距/光圈/镜头/尺寸",
      ["exif_fill.py", "fill"], None),
     ("hash", "SHA256 + MD5 内容哈希",
@@ -121,11 +129,12 @@ def pick_source(prefer_z=False, forced=None):
     raise SystemExit("I 盘和 Z 盘都不可读或为空，请检查盘是否挂载")
 
 
-def pending_of(sql):
-    if not sql or not os.path.isfile(DB):
+def pending_of(sql, db=None):
+    path = os.path.abspath(db or DB)
+    if not sql or not os.path.isfile(path):
         return None
     try:
-        c = sqlite3.connect(DB, timeout=60)
+        c = sqlite3.connect(path, timeout=60)
         n = c.execute(sql).fetchone()[0]
         c.close()
         return n
@@ -133,13 +142,30 @@ def pending_of(sql):
         return None
 
 
+def _resolve_db(a=None):
+    raw = getattr(a, "db", None) if a is not None else None
+    return os.path.abspath(raw or DB)
+
+
+def _with_db(tokens, db):
+    """把 --db 放到脚本名之后、子命令/参数之前；未知脚本拒绝非默认库。"""
+    script, rest = tokens[0], list(tokens[1:])
+    if script in DB_SUPPORTED_SCRIPTS:
+        return [script, "--db", db] + rest
+    if os.path.normcase(os.path.abspath(db)) == os.path.normcase(os.path.abspath(DEFAULT_DB)):
+        return [script] + rest
+    raise ValueError("脚本 %s 不支持 --db，拒绝操作非默认数据库 %s" % (script, db))
+
+
 def run_step(step, a, src):
     key, desc, tmpl, sql = step
-    n = pending_of(sql)
+    db = _resolve_db(a)
+    n = pending_of(sql, db)
     if n == 0 and not a.force:
         print("  %-14s %-34s 已完成，跳过" % (key, desc))
         return True, 0.0
-    cmd = [PY] + [t.format(src=src, jobs=a.jobs) for t in tmpl]
+    args = [t.format(src=src, jobs=a.jobs) for t in tmpl]
+    cmd = [PY] + _with_db(args, db)
     if a.limit and key in ("process", "species_bt", "species_373", "birdpose"):
         cmd += ["--limit", str(a.limit)]
     if a.dry_run:
@@ -155,8 +181,9 @@ def run_step(step, a, src):
 
 
 def main():
+    global DB
     ap = argparse.ArgumentParser(description="新批次入库（I 盘优先，掉盘切 Z 盘）")
-    ap.add_argument("--db", default=DB)
+    ap.add_argument("--db", default=DEFAULT_DB)
     ap.add_argument("--src", default="", help="强制指定源目录")
     ap.add_argument("--prefer", default="i", choices=["i", "z"], help="优先哪个盘")
     ap.add_argument("--steps", default="", help="只跑这些步，逗号分隔")
@@ -166,6 +193,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--skip", default="", help="跳过这些步，逗号分隔")
     a = ap.parse_args()
+    DB = os.path.abspath(a.db)
+    a.db = DB
 
     src, desc = pick_source(prefer_z=(a.prefer == "z"), forced=a.src or None)
     print("=" * 72)

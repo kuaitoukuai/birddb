@@ -66,7 +66,16 @@ MODEL_KEYS = list(MODEL_COLS)
 DEFAULT_MODEL = "arb"
 
 # 读请求结果缓存：以主库 + WAL 文件的大小/mtime 为失效信号，数据一改立即失效。
+# v3.10.0：增加磁盘持久缓存（_cache/viewer）与启动预热。原先进程重启后第一次 meta/report 要
+# 0.2–0.5s 重建；磁盘缓存校验签名一致即可直接加载，首请求回到毫秒级。
+# 设置 BIRDDB_VIEWER_DISK_CACHE=0 可禁用（测试/排障用）。
 _READ_CACHE = {}
+_LIST_CACHE = {}          # /api/list 查询结果 LRU（进程内；key=原始 query string）
+_LIST_CACHE_MAX = 96
+_CACHE_DIR = os.path.join(HERE, "_cache", "viewer")
+_CACHE_FORMAT = 2
+_DISK_CACHE_ENABLED = os.environ.get("BIRDDB_VIEWER_DISK_CACHE", "1").lower() not in ("0", "false", "no")
+_MISS = object()
 
 
 def _cache_sig():
@@ -82,14 +91,121 @@ def _cache_sig():
     return tuple(sig)
 
 
+def _cache_file(key):
+    # 文件名不直接使用用户输入：sha1 固定长，前缀仅便于人看
+    import re
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)[:32]
+    return os.path.join(_CACHE_DIR, "%s_%s.json" % (safe, hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]))
+
+
+def _disk_cache_get(key, sig):
+    if not _DISK_CACHE_ENABLED:
+        return _MISS
+    p = _cache_file(key)
+    try:
+        with open(p, encoding="utf-8") as f:
+            payload = json.load(f)
+        if (isinstance(payload, dict) and payload.get("format") == _CACHE_FORMAT
+                and payload.get("key") == key and tuple(payload.get("sig") or []) == sig):
+            return payload.get("data")
+    except (OSError, ValueError, TypeError):
+        pass
+    return _MISS
+
+
+def _disk_cache_put(key, sig, data):
+    if not _DISK_CACHE_ENABLED:
+        return
+    try:
+        os.makedirs(_CACHE_DIR, exist_ok=True)
+        p = _cache_file(key)
+        tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"format": _CACHE_FORMAT, "key": key, "sig": list(sig), "data": data},
+                      f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, p)
+    except OSError:
+        # 缓存失败绝不影响读请求；下次再重建即可
+        pass
+
+
 def _cached_json(key, builder):
     sig = _cache_sig()
     hit = _READ_CACHE.get(key)
     if hit is not None and hit[0] == sig:
         return hit[1]
+    disk = _disk_cache_get(key, sig)
+    if disk is not _MISS:
+        _READ_CACHE[key] = (sig, disk)
+        return disk
     data = builder()
     _READ_CACHE[key] = (sig, data)
+    _disk_cache_put(key, sig, data)
     return data
+
+
+def _warm_specs():
+    return [("meta", _build_meta), ("report", _build_report), ("stats", _build_stats),
+            ("calendar", lambda: SC.build_calendar(DB)),
+            ("species:" + DEFAULT_MODEL, lambda: _build_species(DEFAULT_MODEL))]
+
+
+def _preload_disk_caches():
+    """只从磁盘加载未过期的缓存，不重建（保持服务秒启动）；返回 (loaded, missing)。"""
+    sig = _cache_sig()
+    loaded = missing = 0
+    for k, _fn in _warm_specs():
+        hit = _READ_CACHE.get(k)
+        if hit is not None and hit[0] == sig:
+            loaded += 1
+            continue
+        disk = _disk_cache_get(k, sig)
+        if disk is not _MISS:
+            _READ_CACHE[k] = (sig, disk)
+            loaded += 1
+        else:
+            missing += 1
+    return loaded, missing
+
+
+def _warm_all_caches():
+    """预热首屏最常用的派生读模型（不依赖 Flask request context）；返回是否全部成功。"""
+    ok = True
+    for k, fn in _warm_specs():
+        try:
+            _cached_json(k, fn)
+        except Exception as e:
+            ok = False
+            print("[cache] warm %s failed: %s: %s" % (k, type(e).__name__, e), file=sys.stderr)
+    return ok
+
+
+_WARM_THREAD = None
+_WARM_STOP = threading.Event()
+
+
+def _start_cache_warmer(interval=2.0):
+    """后台发现 DB/WAL 签名变化时重建缓存；只在 app main() 启动，测试 import 不起线程。"""
+    global _WARM_THREAD
+    if _WARM_THREAD is not None:
+        return
+    _WARM_STOP.clear()
+
+    def loop():
+        last = None
+        while not _WARM_STOP.is_set():
+            try:
+                cur = _cache_sig()
+                if cur != last:
+                    # 只有全部成功才前移 last；遇到写库锁等临时错误，下个 tick 重试
+                    if _warm_all_caches():
+                        last = _cache_sig()
+            except Exception:
+                pass
+            if _WARM_STOP.wait(interval):
+                break
+    _WARM_THREAD = threading.Thread(target=loop, name="birddb-cache-warmer", daemon=True)
+    _WARM_THREAD.start()
 
 
 _META_CACHE = {}   # 兼容 v3.6 引用；实际缓存统一走 _READ_CACHE
@@ -113,7 +229,8 @@ def norm_date(s):
 # 这里优先用新列；万一老库还没跑迁移，自动退回原表达式。
 def _has_shot_date(c):
     try:
-        cols = {r[1] for r in c.execute("PRAGMA table_info(photos)")}
+        # table_info 不返回 GENERATED 列；用 table_xinfo 才能识别 fresh DB 的 shot_date 生成列
+        cols = {r[1] for r in c.execute("PRAGMA table_xinfo(photos)")}
         return "shot_date" in cols
     except Exception:
         return False
@@ -207,7 +324,8 @@ def big_image(pid, kind, pad, maxpx):
         return None, "记录不存在", 404
     if not r["online"]:
         return None, "源文件已失效（换卡或搬移）", 410
-    key = hashlib.md5(("%d|%s|%.2f|%d|%s" % (pid, kind, pad, maxpx, r["mtime"])).encode()).hexdigest()[:20]
+    key = hashlib.md5(("%d|%s|%.2f|%d|%s|%s|%s|%s|%s" % (
+        pid, kind, pad, maxpx, r["mtime"], r["box"], r["W"], r["H"], r["processed_at"] or "")).encode()).hexdigest()[:20]
     cache = os.path.join(BIG_DIR, key + ".jpg")
     if os.path.exists(cache):
         return cache, None, 200
@@ -325,7 +443,7 @@ def _build_meta():
     """
     c = con()
     cols = ["shot_at", "status", "action", "pose_at", "species_bt", "species_ens",
-            "species_ai2", "ai_extra_at", "species_bd", "ai_extra2_at", "ai_aesthetic"] + list(_EXTRA_STAT_COLS)
+            "online", "species_ai2", "ai_extra_at", "species_bd", "ai_extra2_at", "ai_aesthetic"] + list(_EXTRA_STAT_COLS)
     cols = list(dict.fromkeys(cols + [v[0] for v in MODEL_COLS.values()]))
     rows = c.execute("SELECT %s FROM photos" % ",".join(cols)).fetchall()
     c.close()
@@ -336,11 +454,14 @@ def _build_meta():
     n_bird = n_pose = n_bt = n_ens = n_arb = n_extra = n_bd = n_extra2 = 0
     aes_sum, aes_n = 0.0, 0
     for r in rows:
-        shot = r["shot_at"]
-        if shot:
-            dates.add(str(shot)[:10].replace("-", ":"))
-        if r["status"] == "bird":
-            n_bird += 1
+        online = bool(r["online"])
+        if online and r["shot_at"]:
+            dates.add(str(r["shot_at"])[:10].replace("-", ":"))
+        # v3.10.0：全部鸟相关统计统一口径=在线有鸟（与 /api/list 默认筛选一致）；
+        # 旧版这里把 offline/nobird 也算入，KPI 比可筛照片多出几千。
+        if not (online and r["status"] == "bird"):
+            continue
+        n_bird += 1
         for k, (col, _pc, _name) in MODEL_COLS.items():
             v = r[col]
             if v is not None and v != "" and v != "无法判断":
@@ -370,7 +491,9 @@ def _build_meta():
     species = {k: [[name, n] for name, n in cnt.most_common()] for k, cnt in species_c.items()}
     extra_stats = {col: dict(cnt.most_common()) for col, cnt in extra_c.items()}
     c2 = con()
-    n_arb_grp = c2.execute("SELECT COUNT(*) FROM bird_arbitration WHERE ok=1").fetchone()[0]
+    n_arb_grp = c2.execute(
+        "SELECT COUNT(DISTINCT group_id) FROM photos WHERE online=1 AND status='bird' "
+        "AND group_id IS NOT NULL AND IFNULL(species_ai2,'')<>''").fetchone()[0]
     c2.close()
     return {"db": os.path.basename(DB), "dates": sorted(dates, reverse=True), "n_dates": len(dates),
             "total_all": len(rows), "total_bird": n_bird,
@@ -654,6 +777,17 @@ def api_list():
     except ValueError:
         size = 60
 
+    qkey = request.query_string.decode("utf-8", "replace")
+    sig_list = _cache_sig()
+    _hit = _LIST_CACHE.get(qkey)
+    if _hit is not None and _hit[0] == sig_list:
+        _LIST_CACHE.pop(qkey, None)
+        _LIST_CACHE[qkey] = _hit            # LRU 提升
+        _d = _hit[1]
+        return jsonify({"total": _d["total"], "page": _d["page"], "size": _d["size"],
+                        "model": _d["model"], "items": _d["items"],
+                        "ms": int((_t.time() - t0) * 1000)})
+
     w, args, mk = _build_where(a)
     order = ORDER_MAP.get((a.get("order") or "final").strip(), ORDER_MAP["final"])
 
@@ -688,8 +822,10 @@ def api_list():
     items = []
     for r in rows:
         d = dict(r)
-        sp_show = d[col] or d["species_ens"] or d["species_bt"] or d["species_final"] or d["species_ai"]
-        sp_p_show = d.get(pcol_fb) if pcol_fb else None
+        label_sp = d["species"] if d.get("species") else None
+        # 文件头声明的人类标注优先：人工标签非空时，卡片与搜索显示人工物种，不让模型旧种覆盖。
+        sp_show = label_sp or d[col] or d["species_ens"] or d["species_bt"] or d["species_final"] or d["species_ai"]
+        sp_p_show = None if label_sp else (d.get(pcol_fb) if pcol_fb else None)
         if mk == "final" and sp_show and d["species_ai"] and sp_show != d["species_ai"]:
             # final 被人工改过，b32 置信度不再代表它
             sp_p_show = None
@@ -730,6 +866,10 @@ def api_list():
             "verdict": d["verdict"], "label_species": d["species"],
             "sp_show": sp_show, "sp_p_show": sp_p_show,
         })
+    data = {"total": total, "page": page, "size": size, "model": mk, "items": items}
+    _LIST_CACHE[qkey] = (sig_list, data)
+    if len(_LIST_CACHE) > _LIST_CACHE_MAX:
+        _LIST_CACHE.pop(next(iter(_LIST_CACHE)))
     return jsonify({"total": total, "page": page, "size": size, "model": mk,
                     "items": items, "ms": int((_t.time() - t0) * 1000)})
 
@@ -922,12 +1062,17 @@ def api_label():
     d = request.get_json(force=True)
     pid = int(d["id"])
     v = (d.get("verdict") or "").strip()
-    sp = (d.get("species") or "").strip()
+    has_sp = "species" in d
+    sp = (d.get("species") or "").strip() if has_sp else None
     reason = (d.get("reason") or "").strip()
     c = con()
     if not v and not sp:
+        # 清除：直接删行（旧实现前端总带自动物种，导致“清除”变成仅写回一个模型猜测的 labels 行）
         c.execute("DELETE FROM labels WHERE photo_id=?", (pid,))
     else:
+        if not has_sp:
+            old = c.execute("SELECT species FROM labels WHERE photo_id=?", (pid,)).fetchone()
+            sp = old["species"] if old else None
         c.execute("""INSERT INTO labels(photo_id,species,verdict,reason,by,at) VALUES(?,?,?,?,?,?)
                      ON CONFLICT(photo_id) DO UPDATE SET
                        species=excluded.species, verdict=excluded.verdict,
@@ -991,30 +1136,25 @@ def api_knowledge():
     return jsonify({"ok": True, "items": items, "n_species": len(items), "n_cases": n_case})
 
 
-@app.route("/api/species")
-def api_species():
-    """物种相册：每个物种的代表照 + 统计"""
-    mk = (request.args.get("model") or DEFAULT_MODEL).strip()
+def _build_species(mk=DEFAULT_MODEL):
+    """物种相册数据构建（纯函数，无 request 依赖，可预热/持久化）。"""
     if mk not in MODEL_COLS:
         mk = DEFAULT_MODEL
-    sig = _cache_sig()
-    hit = _READ_CACHE.get("species:" + mk)
-    if hit is not None and hit[0] == sig:
-        return jsonify(hit[1])
     c = con()
     col, pcol, _ = MODEL_COLS[mk]
+    ap_sql = ("ROUND(AVG(species_p),3) AS ap" if pcol else "NULL AS ap")
     # 每个物种取综合分最高的一张当封面。
-    # v3.7.0：原来每个物种再查一次封面（N+1），现改为一次窗口函数查询。
+    # v3.7.0 窗口去 N+1；v3.10.0：ap 按所选模型置信列算，不再永远 avg(species_ai2_p)。
     rows = [dict(r) for r in c.execute("""
         WITH f AS (
-            SELECT p.id, p.%s AS sp, p.group_id, p.species_ai2_p, p.ai_aesthetic,
+            SELECT p.id, p.%s AS sp, p.%s AS species_p, p.group_id, p.ai_aesthetic,
                    p.score, p.score_final, p.shot_at
             FROM photos p
             WHERE p.online=1 AND p.status='bird'
               AND p.%s IS NOT NULL AND p.%s<>'' AND p.%s<>'无法判断'
         ), agg AS (
             SELECT sp, COUNT(*) n, COUNT(DISTINCT group_id) g,
-                   ROUND(AVG(species_ai2_p),3) ap,
+                   %s,
                    ROUND(AVG(ai_aesthetic),1) aes,
                    MAX(score) best, MAX(score_final) best_final,
                    MIN(shot_at) t0, MAX(shot_at) t1
@@ -1027,27 +1167,30 @@ def api_species():
         SELECT agg.sp, agg.n, agg.g, agg.ap, agg.aes, agg.best, agg.best_final,
                agg.t0, agg.t1, ranked.id AS cover_id
         FROM agg JOIN ranked ON ranked.sp=agg.sp AND ranked.rn=1
-        ORDER BY agg.n DESC""" % (col, col, col, col))]
+        ORDER BY agg.n DESC""" % (col, pcol or "species_p", col, col, col, ap_sql))]
     for d in rows:
         d["species"] = d["sp"]
     c.close()
-    data = {"ok": True, "model": mk, "items": rows,
+    return {"ok": True, "model": mk, "items": rows,
             "n_species": len(rows), "total": sum(x["n"] for x in rows)}
-    _READ_CACHE["species:" + mk] = (sig, data)
-    return jsonify(data)
+
+
+@app.route("/api/species")
+def api_species():
+    """物种相册：每个物种的代表照 + 统计（内存+磁盘签名缓存）"""
+    mk = (request.args.get("model") or DEFAULT_MODEL).strip()
+    if mk not in MODEL_COLS:
+        mk = DEFAULT_MODEL
+    return jsonify(_cached_json("species:" + mk, lambda: _build_species(mk)))
 
 
 @app.route("/api/report")
 def api_report():
-    """统计报表：一次有序扫描后在内存聚合，返回结构与 v3.6.0 一致。
+    return jsonify(_cached_json("report", _build_report))
 
-    v3.7.0：原版 18+ 次全表 GROUP BY，2.3 秒；现在 1 次 SELECT + Python Counter，
-    并按数据库文件签名缓存，重复打开看板接近 0 ms。
-    """
-    sig = _cache_sig()
-    hit = _READ_CACHE.get("report")
-    if hit is not None and hit[0] == sig:
-        return jsonify(hit[1])
+
+def _build_report():
+    """统计报表：一次有序扫描后在内存聚合，返回结构与 v3.6.0 一致。"""
     c = con()
     out = {}
     dims = ("ai_age", "ai_sex", "ai_pose", "ai_habitat", "ai_quality",
@@ -1094,16 +1237,16 @@ def api_report():
                 s = protect_species.setdefault(prot, set())
                 if v is not None:
                     s.add(v)
+            if r["ai_extra_at"]:
+                n_extra += 1
+            if r["ai_extra2_at"]:
+                n_extra2 += 1
         if on and r["shot_at"] is not None:
             d = str(r["shot_at"])[:10]
             cell = by_date.setdefault(d, [0, 0])
             cell[0] += 1
             if r["status"] == "bird":
                 cell[1] += 1
-        if r["ai_extra_at"]:
-            n_extra += 1
-        if r["ai_extra2_at"]:
-            n_extra2 += 1
 
     # API 键名沿用 v3.6.0（age/sex/...），内部列名是 ai_age/ai_sex/...
     out_names = {"ai_age": "age", "ai_sex": "sex", "ai_pose": "pose",
@@ -1121,8 +1264,11 @@ def api_report():
     out["protect_species"] = {k: len(v) for k, v in protect_species.items()}
 
     c2 = con()
-    groups_n = c2.execute("SELECT COUNT(*) FROM groups").fetchone()[0]
-    arb_groups = c2.execute("SELECT COUNT(*) FROM bird_arbitration WHERE ok=1").fetchone()[0]
+    groups_n = c2.execute("SELECT COUNT(DISTINCT group_id) FROM photos "
+                          "WHERE online=1 AND status='bird' AND group_id IS NOT NULL").fetchone()[0]
+    arb_groups = c2.execute("SELECT COUNT(DISTINCT group_id) FROM photos "
+                            "WHERE online=1 AND status='bird' AND group_id IS NOT NULL "
+                            "AND IFNULL(species_ai2,'')<>''").fetchone()[0]
     try:
         knowledge_n = c2.execute("SELECT COUNT(*) FROM bird_knowledge").fetchone()[0]
     except sqlite3.Error:
@@ -1134,8 +1280,7 @@ def api_report():
         "groups": groups_n, "species": len(species_c), "arb_groups": arb_groups,
         "n_extra": n_extra, "n_extra2": n_extra2, "n_knowledge": knowledge_n,
     }
-    _READ_CACHE["report"] = (sig, out)
-    return jsonify(out)
+    return out
 
 
 def _calendar_cached():
@@ -1203,12 +1348,12 @@ def api_calendar_html():
 
 @app.route("/api/stats")
 def api_stats():
-    """筛选面板用不到，但便于命令行核对"""
-    # v3.7.0：一次扫描替代十余次 COUNT(DISTINCT col)/GROUP BY，并按 DB 签名缓存。
-    sig = _cache_sig()
-    hit = _READ_CACHE.get("stats")
-    if hit is not None and hit[0] == sig:
-        return jsonify(hit[1])
+    """筛选面板用不到，但便于命令行核对（内存+磁盘签名缓存）"""
+    return jsonify(_cached_json("stats", _build_stats))
+
+
+def _build_stats():
+    # v3.7.0：一次扫描替代十余次 COUNT(DISTINCT col)/GROUP BY。
     c = con()
     out = {}
     status_c, verdict_c, date_c = Counter(), Counter(), Counter()
@@ -1228,8 +1373,7 @@ def api_stats():
     out["verdict"] = dict(verdict_c)
     out["dates"] = [[d, date_c[d]] for d in sorted(date_c, reverse=True)]
     out["models"] = model_c
-    _READ_CACHE["stats"] = (sig, out)
-    return jsonify(out)
+    return out
 
 
 def main():
@@ -1239,6 +1383,10 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--thumb", type=int, default=THUMB_W)
+    ap.add_argument("--no-cache-warmer", action="store_true",
+                    help="不启动后台缓存预热线程（仍使用内存/磁盘缓存）")
+    ap.add_argument("--warm-cache-only", action="store_true",
+                    help="只构建并写盘首屏读模型缓存后退出（部署/批处理后调用）")
     a = ap.parse_args()
     if not os.path.exists(a.db):
         print("数据库不存在：%s\n先运行 python birddb.py init && python birddb.py import <目录>" % a.db)
@@ -1248,6 +1396,19 @@ def main():
     print("鸟片库查看器 v%s  http://%s:%d" % (VERSION, a.host, a.port))
     print("数据库 %s" % os.path.abspath(DB))
     print("组件版本 viewer.py %s" % COMPONENTS.get("viewer.py", "?"))
+    if a.warm_cache_only:
+        _tw = time.perf_counter()
+        _ok = _warm_all_caches()
+        print("[cache] 预热%s，用时 %.1f ms（磁盘缓存→%s）" % (
+            "完成" if _ok else "部分失败", (time.perf_counter() - _tw) * 1000, _CACHE_DIR))
+        return
+    _tw = time.perf_counter()
+    _loaded, _missing = _preload_disk_caches()
+    print("[cache] 磁盘缓存预载 %d/%d（%d 缺失，后台构建；%.1f ms）" % (
+        _loaded, _loaded + _missing, _missing, (time.perf_counter() - _tw) * 1000))
+    if not a.no_cache_warmer:
+        # 缺失项后台建，不再让 app.run 之前同步等 1.5s；首次请求若撞上未建完会自行构建。
+        _start_cache_warmer()
     app.run(host=a.host, port=a.port, debug=False, threaded=True)
 
 

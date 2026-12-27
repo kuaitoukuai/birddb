@@ -29,6 +29,9 @@ DB = os.path.join(HERE, "鸟片库.db")
 
 # (索引名, 表, 列表达式, 说明)
 INDEXES = [
+    ("idx_photos_online_status_final", "photos", "online, status, score_final DESC, score DESC, id",
+                                        "主列表：在线有鸟+后置综合分排序（v3.10 106×）"),
+    ("idx_photos_score_final",   "photos", "score_final", "后置综合分"),
     ("idx_photos_online_status", "photos", "online, status", "列表默认条件"),
     ("idx_photos_shot_date",     "photos", "shot_date", "按日期筛选/分组"),
     ("idx_photos_species_ai2",   "photos", "species_ai2", "物种筛选"),

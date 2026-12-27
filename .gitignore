@@ -34,6 +34,7 @@ _external/
 models/
 
 # ---------- 运行期产物 ----------
+_cache/
 *.log
 __pycache__/
 *.pyc

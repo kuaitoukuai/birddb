@@ -744,17 +744,27 @@ def enhance_photo(db, photo_id, kind="crop", profile="natural", pad=0.15,
 
 
 def list_enhancements(db, photo_id=None, limit=30):
-    con = sqlite3.connect(db, timeout=30)
-    con.row_factory = sqlite3.Row
+    """只读查询成片列表：不建表、不写库（/api/detail 每次都会调用它）。
+
+    旧实现每次 sqlite3.connect(读写) + ensure_schema（DDL 写事务）约 2.5ms/次；
+    这里用 mode=ro 打开（不拿写锁，不执行 ensure_schema）。老库还没有
+    enhancements 表时返回 []（与旧行为一致）；sqlite3.OperationalError 均按空列表处理。
+    """
+    from pathlib import Path
+    con = None
     try:
-        ensure_schema(con)
+        con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+        con.row_factory = sqlite3.Row
         if photo_id:
             rows = con.execute("SELECT * FROM enhancements WHERE photo_id=? ORDER BY id DESC", (int(photo_id),)).fetchall()
         else:
             rows = con.execute("SELECT * FROM enhancements ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
         return [_row_dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
     finally:
-        con.close()
+        if con is not None:
+            con.close()
 
 
 def stats(db):
@@ -878,6 +888,14 @@ def _write_showcase_sheet(path, title, panels, detail_xy, detail_size=100, panel
         im.save(path)
 
 
+def _safe_prefix(prefix, default="showcase"):
+    """把输出文件名前缀清洗成纯文件名片段：不允许分隔符/上跳（../）与 Windows 非法字符。"""
+    import re
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(prefix or ""))
+    s = s.strip(" .")
+    return s or default
+
+
 def showcase_photos(db, ids, out_dir=None, sr="x4plus", device="auto", kind="crop",
                     profile="natural", pad=0.15, denoise="auto", target=108.0, exposure_ev=0.0,
                     sr_max_input=768, tile=256, tile_pad=16, threads=None, force=False,
@@ -899,6 +917,7 @@ def showcase_photos(db, ids, out_dir=None, sr="x4plus", device="auto", kind="cro
         out_dir = os.path.join(ENH_DIR, "_showcase")
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
+    prefix = _safe_prefix(prefix, default="p4_showcase")
     src = sqlite3.connect(db, timeout=30)
     src.row_factory = sqlite3.Row
     try:
@@ -982,9 +1001,9 @@ def showcase_photos(db, ids, out_dir=None, sr="x4plus", device="auto", kind="cro
              "", "| photo | 物种 | 原文件 | 成片尺寸 | SR 输入 | SR 用时 | 总用时 | 成片 |",
              "|---:|---|---|---|---|---:|---:|---|"]
     for it in items:
-        lines.append("| %s | %s | %s | %dx%d | %dx%d | %s ms | %s ms | [JPG](%s) |" % (
+        lines.append("| %s | %s | %s | %dx%d | %dx%d | %s ms | %s ms | [JPG](<%s>) |" % (
             it["photo_id"], it["species"], it["name"], it["width"], it["height"], it["sr_input_w"], it["sr_input_h"],
-            it["sr_ms"], it["elapsed_ms"], os.path.basename(it["out_path"])))
+            it["sr_ms"], it["elapsed_ms"], os.path.abspath(it["out_path"]).replace("\\", "/")))
     lines += ["", "拼图：上排是整图等比缩小（各栏同宽），下排是同一块细节在最终 4x 分辨率下的 1:1 像素（裁自 SR 输出）。"
                   "对照栏包含原片 Lanczos 4x、原像素 nearest 4x、可选 x4v3、以及目标模型；所有栏位都来自同一 SR 输入、输出同尺寸。", ""]
     for it in items:

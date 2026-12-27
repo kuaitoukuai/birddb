@@ -585,11 +585,15 @@ function zoom(dir){
 async function setVerdict(v){
   if(S.cur<0) return;
   const x = S.items[S.cur];
-  const body = {id:x.id, verdict:v, species:x.species_final||x.species_ai||''};
+  // 保留人工已改物种；清除时明确发送空物种让后端 DELETE，不能拿模型猜测冒充人工标注。
+  const sp = v ? (x.label_species || x.species_final || x.species_ai || '') : '';
+  const body = {id:x.id, verdict:v, species:sp};
   const r = await fetch('/api/label', {method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify(body)});
   if(!r.ok){ toast('保存失败'); return; }
   x.verdict = v || null;
+  x.label_species = sp || null;
+  if(x.label_species) x.sp_show = x.label_species;
   toast(v==='pick'?'已标记入选':v==='reject'?'已标记剔除':v==='unsure'?'已标记存疑':'已清除标注');
   if(v && S.cur < S.items.length-1) step(1); else closeLb();
 }
@@ -1168,9 +1172,8 @@ $('cal_open').onclick = ()=>{ window.open('/api/calendar.html', '_blank'); };
     ' 张 · 七维 ' + (m.n_extra||0) + ' · 生态美学 ' + (m.n_extra2||0) +
     (m.aes_avg!=null ? ' (均分'+m.aes_avg+')' : '');
   fillSpecies();
-  const t = new Date();
-  $('f_date_from').value = isoDay(new Date(t.getTime() - 2*86400000));
-  $('f_date_to').value = isoDay(t);
+  // v3.10.0：不再默认限定“最近两天”。库里最后拍摄日若早于今天，首屏就是 0 张（用户误以为库空）。
+  // 默认展示全部在线有鸟、按后置综合分排序；日期快捷按钮仍可主动筛选最近 N 天。
   S.size = 60;
   load();
 })();

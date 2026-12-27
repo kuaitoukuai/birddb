@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS photos (
     mtime       REAL,
     -- EXIF
     shot_at     TEXT,
+    shot_date   TEXT GENERATED ALWAYS AS (substr(shot_at,1,10)) STORED,
     iso         REAL,
     fnum        REAL,                     -- 光圈 F 值
     focal       REAL,                     -- 焦距 mm
@@ -334,6 +335,18 @@ MIGRATE_COLS = {
     "score_parts": "TEXT",
     "score_final_ver": "TEXT",
     "score_final_at": "TEXT",
+    # v3.10.0 · 空库 init 补齐：原先这些列靠各脚本临时 ALTER，fresh DB 缺 29 列
+    "species_ai": "TEXT", "species_p": "REAL", "species_top3": "TEXT",
+    "species_at": "TEXT", "species_src": "TEXT",
+    "species_final": "TEXT", "species_final_src": "TEXT",
+    "species_l14": "TEXT", "species_l14_p": "REAL",
+    "species_l14_top3": "TEXT", "species_l14_at": "TEXT", "species_alt_top3": "TEXT",
+    "ai_aes_norm": "REAL", "ai_aes_in_group": "REAL",
+    "dhash": "INTEGER", "dup_cluster": "INTEGER", "dup_dist": "INTEGER",
+    "group_id_orig": "INTEGER", "is_dup_best": "INTEGER",
+    "topiq": "REAL", "topiq_at": "TEXT",
+    "q_bright": "REAL", "q_clip_hi": "REAL", "q_clip_lo": "REAL",
+    "q_contrast": "REAL", "q_noise": "REAL", "q_sharp": "REAL", "q_at": "TEXT",
 }
 def connect(db):
     con = sqlite3.connect(db, timeout=60)
@@ -351,8 +364,12 @@ def connect(db):
             if added:
                 con.commit()
                 print("[schema] 补列: %s" % ", ".join(added))
-            # v12：综合分 v2 排序索引（列已在上面迁移补齐）
+            # v12：综合分 v2 排序索引；v13：主列表过滤+排序复合索引
+            # （online,status 定位 + score_final DESC 顺序取前 N，不再对 9106 行临时排序：
+            #  实测 110ms→1.04ms ≈106×；UI `/api/list?status=bird&online=1` 核心查询）
             con.execute("CREATE INDEX IF NOT EXISTS idx_photos_score_final ON photos(score_final)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_photos_online_status_final "
+                        "ON photos(online,status,score_final DESC,score DESC,id)")
         # 外部工具测量表（老库也能自动建）
         con.executescript("""
         CREATE TABLE IF NOT EXISTS tool_runs (
@@ -697,34 +714,113 @@ def process_one(path):
 
 # ============================== scan / process ==============================
 
-def iter_files(root, recursive):
-    if os.path.isfile(root):
-        yield root
+def iter_file_entries(root, recursive):
+    """产出 (path, stat)，用 os.scandir 的 Windows 缓存元数据，仅一次目录往返。
+
+    v3.10.0：旧 iter_files 先 os.path.getsize（网络盘一次往返），cmd_scan 又 os.stat 一次，
+    Z 盘 3623 文件实测 8.59s；scandir stat 命中目录枚举缓存，可把扫描降到亚秒级。
+    """
+    try:
+        if os.path.isfile(root):
+            st = os.stat(root)
+            if st.st_size >= MIN_BYTES and os.path.splitext(root)[1].lower() in ALL_EXT:
+                yield root, st
+            return
+        if not os.path.isdir(root):
+            return
+    except OSError:
         return
-    if recursive:
-        for dp, dns, fns in os.walk(root):
-            dns[:] = [d for d in dns if d not in SKIP_DIRS]
-            for fn in fns:
-                if os.path.splitext(fn)[1].lower() not in ALL_EXT:
-                    continue
-                p = os.path.join(dp, fn)
-                try:
-                    if os.path.getsize(p) < MIN_BYTES:
+
+    def scan_dir(d):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if recursive and e.name not in SKIP_DIRS:
+                                yield from scan_dir(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            if os.path.splitext(e.name)[1].lower() in ALL_EXT:
+                                st = e.stat(follow_symlinks=False)   # cached find-data, 不再 syscall
+                                if st.st_size >= MIN_BYTES:
+                                    yield e.path, st
+                    except OSError:
                         continue
-                except OSError:
-                    continue
-                yield p
+        except OSError:
+            return
+
+    yield from scan_dir(root)
+
+
+def iter_files(root, recursive):
+    """兼容旧调用：只产路径；需要 size/mtime 时请用 iter_file_entries 避免重复 stat。"""
+    for p, _st in iter_file_entries(root, recursive):
+        yield p
+
+
+def iter_file_entries_parallel(root, workers=8):
+    """递归扫描目录：顶层子目录用线程并行，Windows SMB 目录枚举的延迟可重叠。
+
+    仅用于目录根（文件根直接走 iter_file_entries）。结果不保证排序；cmd_scan 不依赖顺序。
+    同一棵树 16,396 文件：单线程 scandir 1.36s，8 线程 0.85s（旧双 stat 80.8s）。
+    """
+    if not os.path.isdir(root):
+        yield from iter_file_entries(root, False)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    def collect(d):
+        out = []
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if e.name not in SKIP_DIRS:
+                                out.extend(collect(e.path))
+                        elif e.is_file(follow_symlinks=False):
+                            if os.path.splitext(e.name)[1].lower() in ALL_EXT:
+                                st = e.stat(follow_symlinks=False)
+                                if st.st_size >= MIN_BYTES:
+                                    out.append((e.path, st))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return out
+
+    try:
+        with os.scandir(root) as it:
+            entries = list(it)
+    except OSError:
+        return
+    tops, root_files = [], []
+    for e in entries:
+        try:
+            if e.is_dir(follow_symlinks=False):
+                if e.name not in SKIP_DIRS:
+                    tops.append(e.path)
+            elif e.is_file(follow_symlinks=False):
+                if os.path.splitext(e.name)[1].lower() in ALL_EXT:
+                    st = e.stat(follow_symlinks=False)
+                    if st.st_size >= MIN_BYTES:
+                        root_files.append((e.path, st))
+        except OSError:
+            continue
+    for x in root_files:
+        yield x
+    if not tops:
+        return
+    n = max(1, min(int(workers or 1), len(tops)))
+    if n == 1:
+        for d in tops:
+            for x in collect(d):
+                yield x
     else:
-        for fn in sorted(os.listdir(root)):
-            p = os.path.join(root, fn)
-            if not os.path.isfile(p) or os.path.splitext(fn)[1].lower() not in ALL_EXT:
-                continue
-            try:
-                if os.path.getsize(p) < MIN_BYTES:
-                    continue
-            except OSError:
-                continue
-            yield p
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            for part in ex.map(collect, tops):
+                for x in part:
+                    yield x
 
 
 def cmd_scan(args):
@@ -735,21 +831,30 @@ def cmd_scan(args):
     iid = cur.lastrowid
     con.commit()
 
-    # 已存在的 (path -> size,mtime)
-    have = {r[0]: (r[1], r[2]) for r in con.execute("SELECT path,size,mtime FROM photos")}
-    seen = new = upd = 0
+    # 已存在的 (path -> size,mtime,id,group_id,online)
+    have = {r[0]: (r[1], r[2], r[3], r[4], r[5]) for r in con.execute(
+        "SELECT path,size,mtime,id,group_id,online FROM photos")}
+    seen = new = upd = restored = 0
     batch = []
     now = datetime.now().isoformat(timespec='seconds')
-    for p in iter_files(args.src, args.recursive):
+    workers = getattr(args, "scan_workers", 0)
+    if workers == 0:
+        workers = min(8, max(1, os.cpu_count() or 4))
+    entries = (iter_file_entries_parallel(args.src, workers=workers)
+               if args.recursive and workers > 1 else iter_file_entries(args.src, args.recursive))
+    for p, st in entries:
         seen += 1
-        try:
-            st = os.stat(p)
-        except OSError:
-            continue
         key = os.path.abspath(p)
         old = have.get(key)
         if old and int(old[0] or 0) == st.st_size and abs((old[1] or 0) - st.st_mtime) < 1:
+            if not old[4]:   # v3.10.0：曾在盘上消失的文件回来了，恢复在线
+                con.execute("UPDATE photos SET online=1, last_seen=? WHERE id=?", (now, old[2]))
+                restored += 1
             continue
+        if old:
+            # 内容变了（size/mtime）：旧记录不能把旧物种/评分/标注套到新内容。
+            # 保留旧记录为 offline/replaced（人工标注随旧 id 保留），同路径新建一条 pending 记录。
+            _retire_replaced_photo(con, old[2], old[3], key, now)
         batch.append((key, os.path.dirname(key), os.path.basename(key),
                       os.path.splitext(key)[1].lower(), st.st_size, st.st_mtime, iid, now))
         if len(batch) >= 2000:
@@ -764,9 +869,26 @@ def cmd_scan(args):
                 (datetime.now().isoformat(timespec='seconds'), seen, new, iid))
     con.commit()
     tot = con.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
-    print("扫描 %d 个文件，新增/更新 %d，库内共 %d 张，用时 %.1fs" % (seen, new, tot, time.time() - t0))
     con.close()
+    print("扫描 %d 个文件，新增/更新 %d%s，库内共 %d 张，用时 %.1fs" % (
+        seen, new, ("（另有 %d 张离线文件恢复在线）" % restored) if restored else "", tot, time.time() - t0))
     return new
+
+
+def _retire_replaced_photo(con, pid, group_id, path, now):
+    """源文件内容变化：旧记录保留为 offline/replaced，同路径新内容作为全新 pending 记录入库。
+
+    不删除旧 labels/tool_measurements：它们属于旧内容，只挂在新记录之外，人工结论不会污染新片。
+    若旧记录在组内，把该组 AI 仲裁标为失效，待新成员重分组后重判。
+    """
+    stamp = time.time_ns()
+    marker = "%s #replaced#%d@%d" % (path, int(pid), stamp)
+    if group_id is not None:
+        con.execute("""UPDATE bird_arbitration SET ok=0,
+                       err=CASE WHEN IFNULL(err,'')='' THEN 'source_replaced' ELSE err||';source_replaced' END
+                       WHERE group_id=? AND ok=1""", (group_id,))
+    con.execute("UPDATE photos SET path=?, online=0, status='replaced', err='source_replaced', last_seen=? WHERE id=?",
+                (marker, now, pid))
 
 
 def _upsert_batch(con, batch):
@@ -792,12 +914,9 @@ def cmd_relocate(args):
 
     now = datetime.now().isoformat(timespec='seconds')
     moved, dup, nomatch, gone = [], [], [], []
-    for fp in iter_files(root, True):
+    for fp, st in iter_file_entries(root, True):
         fn = os.path.basename(fp)
-        try:
-            sz = os.stat(fp).st_size
-        except OSError:
-            continue
+        sz = st.st_size
         cands = [r for r in idx.get(fn, []) if int(r["size"] or 0) == sz]
         if not cands:
             nomatch.append(fp)
@@ -1120,7 +1239,7 @@ def cmd_score(args):
     con = connect(args.db)
     rows = list(con.execute("""
         SELECT id, group_id, q_focus, conf, box_long, W, over, under
-        FROM photos WHERE status='bird' AND online=1"""))
+        FROM photos WHERE status='bird' AND online=1 ORDER BY id"""))
     if not rows:
         print("没有有鸟照片可评分")
         con.close()
@@ -1509,18 +1628,49 @@ def cmd_backups(args):
 
 
 def cmd_label(args):
-    """从 CSV 回写标注：列 file,species,verdict,reason,note"""
+    """从 CSV 回写标注：优先用 id / path 唯一定位；仅有 file 时重名必须报错不猜。
+
+    列：id 或 path（推荐）/ file,species,verdict,reason,note。
+    v3.10.0 修：旧 SQL 按 name LIMIT 1，9L5A0001.CR2 等 4 个同名文件会写错 nobird 旧记录。
+    """
     import csv
     con = connect(args.db)
-    n = 0
+    n = skipped = 0
     with open(args.csv, encoding="utf-8-sig") as f:
         for row in csv.DictReader(f):
-            fn = row.get("file") or row.get("文件") or ""
-            if not fn:
-                continue
-            pid = con.execute("SELECT id FROM photos WHERE name=? LIMIT 1", (fn,)).fetchone()
-            if not pid:
-                print("  ? 找不到 %s" % fn)
+            rid = (row.get("id") or row.get("ID") or "").strip()
+            path = (row.get("path") or row.get("路径") or row.get("完整路径") or "").strip()
+            fn = (row.get("file") or row.get("文件名") or row.get("文件") or "").strip()
+            pid = None
+            if rid:
+                try:
+                    rid_i = int(rid)
+                except ValueError:
+                    print("  ! id 不是整数：%r，跳过" % rid)
+                    skipped += 1
+                    continue
+                hit = con.execute("SELECT id FROM photos WHERE id=?", (rid_i,)).fetchone()
+                if hit:
+                    pid = hit[0]
+            elif path:
+                hit = con.execute("SELECT id FROM photos WHERE path=?", (path,)).fetchone()
+                if not hit:
+                    hit = con.execute("SELECT id FROM photos WHERE path=?", (os.path.abspath(path),)).fetchone()
+                if hit:
+                    pid = hit[0]
+            elif fn:
+                cands = [r[0] for r in con.execute(
+                    "SELECT id FROM photos WHERE name=? ORDER BY online DESC, id LIMIT 20", (fn,))]
+                if len(cands) == 1:
+                    pid = cands[0]
+                elif len(cands) > 1:
+                    print("  ! 文件名 %s 有 %d 条同名记录（id=%s），请用 id 或 path 列；跳过"
+                          % (fn, len(cands), ",".join(str(x) for x in cands[:8]) + ("…" if len(cands) > 8 else "")))
+                    skipped += 1
+                    continue
+            if pid is None:
+                print("  ? 找不到 %s" % (rid or path or fn or "(空行)"))
+                skipped += 1
                 continue
             con.execute("""INSERT INTO labels(photo_id,species,verdict,reason,note,by,at)
                            VALUES(?,?,?,?,?,?,?)
@@ -1528,14 +1678,14 @@ def cmd_label(args):
                              species=excluded.species, verdict=excluded.verdict,
                              reason=excluded.reason, note=excluded.note,
                              by=excluded.by, at=excluded.at""",
-                        (pid[0], row.get("species") or row.get("物种"),
+                        (pid, row.get("species") or row.get("物种"),
                          row.get("verdict") or row.get("判定"),
                          row.get("reason") or row.get("原因"),
                          row.get("note") or row.get("备注"),
                          args.by, datetime.now().isoformat(timespec='seconds')))
             n += 1
     con.commit()
-    print("写入标注 %d 条" % n)
+    print("写入标注 %d 条，跳过 %d 条（重名/找不到）" % (n, skipped))
     con.close()
 
 
@@ -1581,14 +1731,14 @@ def cmd_exif(args):
                 ok_n += 1
                 buf.append((ex_d, pid))
             if len(buf) >= 500:
-                _write_exif(con, buf)
+                _write_exif(con, buf, overwrite=args.force)
                 buf = []
             if done % 500 == 0:
                 el = time.time() - t0
                 print("  %d/%d  %.0fs  ETA %.0fs"
                       % (done, len(rows), el, el / done * (len(rows) - done)), flush=True)
     if buf:
-        _write_exif(con, buf)
+        _write_exif(con, buf, overwrite=args.force)
     con.commit()
 
     print("回填完成：成功 %d / %d，用时 %.1f 秒" % (ok_n, len(rows), time.time() - t0))
@@ -1601,17 +1751,29 @@ def cmd_exif(args):
     con.close()
 
 
-def _write_exif(con, buf):
-    """COALESCE 保留已有非空值，只用新读到的补空"""
-    con.executemany("""UPDATE photos SET
-        shot_at=COALESCE(shot_at,?), iso=COALESCE(iso,?), fnum=COALESCE(fnum,?),
-        focal=COALESCE(focal,?), shutter=COALESCE(NULLIF(shutter,''),?),
-        shutter_s=COALESCE(shutter_s,?),
-        lens=COALESCE(NULLIF(lens,''),?), camera=COALESCE(NULLIF(camera,''),?),
-        ev=COALESCE(ev,?), meter=COALESCE(NULLIF(meter,''),?),
-        wb=COALESCE(NULLIF(wb,''),?), prog=COALESCE(NULLIF(prog,''),?),
-        body_sn=COALESCE(NULLIF(body_sn,''),?)
-        WHERE id=?""",
+def _write_exif(con, buf, overwrite=False):
+    """默认 COALESCE 保留已有非空值；--force 时新读到的非空值覆盖旧值（修 v3.9.0 无法纠正错 EXIF）。"""
+    if overwrite:
+        sql = """UPDATE photos SET
+            shot_at=COALESCE(NULLIF(?,''),shot_at), iso=COALESCE(?,iso), fnum=COALESCE(?,fnum),
+            focal=COALESCE(?,focal), shutter=COALESCE(NULLIF(?,''),shutter),
+            shutter_s=COALESCE(?,shutter_s),
+            lens=COALESCE(NULLIF(?,''),lens), camera=COALESCE(NULLIF(?,''),camera),
+            ev=COALESCE(?,ev), meter=COALESCE(NULLIF(?,''),meter),
+            wb=COALESCE(NULLIF(?,''),wb), prog=COALESCE(NULLIF(?,''),prog),
+            body_sn=COALESCE(NULLIF(?,''),body_sn)
+            WHERE id=?"""
+    else:
+        sql = """UPDATE photos SET
+            shot_at=COALESCE(shot_at,?), iso=COALESCE(iso,?), fnum=COALESCE(fnum,?),
+            focal=COALESCE(focal,?), shutter=COALESCE(NULLIF(shutter,''),?),
+            shutter_s=COALESCE(shutter_s,?),
+            lens=COALESCE(NULLIF(lens,''),?), camera=COALESCE(NULLIF(camera,''),?),
+            ev=COALESCE(ev,?), meter=COALESCE(NULLIF(meter,''),?),
+            wb=COALESCE(NULLIF(wb,''),?), prog=COALESCE(NULLIF(prog,''),?),
+            body_sn=COALESCE(NULLIF(body_sn,''),?)
+            WHERE id=?"""
+    con.executemany(sql,
                      [(d.get("shot_at"), d.get("iso"), d.get("fnum"), d.get("focal"),
                        d.get("shutter"), d.get("shutter_s"), d.get("lens"), d.get("camera"),
                        d.get("ev"), d.get("meter"), d.get("wb"), d.get("prog"),
@@ -1620,12 +1782,17 @@ def _write_exif(con, buf):
 
 
 def cmd_init(args):
+    # 第一次 connect 确保核心表存在（此时 photos 可能尚不存在）；
+    # SCHEMA 建完基础表后必须再 connect 一次，才会把 MIGRATE_COLS 全量补齐
+    # （v3.10.0 修：旧实现空库 init 后缺 28 个物种/美学/评分列，viewer 直接 500）。
     con = connect(args.db)
     con.executescript(SCHEMA)
     con.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
     con.commit()
     con.close()
-    print("数据库已就绪：%s" % os.path.abspath(args.db))
+    con = connect(args.db)       # photos 已存在 → 补全部迁移列 + 索引 + enhancements
+    con.close()
+    print("数据库已就绪：%s（完整 schema v%d）" % (os.path.abspath(args.db), SCHEMA_VERSION))
 
 
 def cmd_version(args):
@@ -1674,6 +1841,8 @@ def main():
     p = sub.add_parser("scan", help="扫描文件入库")
     p.add_argument("src")
     p.add_argument("--recursive", action="store_true")
+    p.add_argument("--scan-workers", type=int, default=0,
+                   help="递归扫描的目录枚举线程数；0=自动(最多8)，1=单线程")
     p.set_defaults(func=cmd_scan)
 
     p = sub.add_parser("process", help="检测+质量（耗 CPU）")

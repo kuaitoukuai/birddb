@@ -319,6 +319,31 @@ def csv_bytes(data, kind):
 
 # ============================== XLSX ==============================
 
+def workbook_tips(data):
+    """XLSX「读表提示」：所有数字由 data 派生，空库/字段缺失时也安全。"""
+    tips = [
+        "1. 表 1 只列「有有效物种记录」的日期；无有效物种的日期不占矩阵列，但在「按日期汇总」可见。",
+    ]
+    latest = None
+    for d in reversed(data.get("by_date") or []):
+        if d.get("birds"):
+            latest = d
+            break
+    if latest:
+        sp = "、".join("%s %d张" % (x.get("name") or "", x.get("count") or 0)
+                       for x in latest.get("species") or []) or "无有效物种记录"
+        tips.append("2. 最近有鸟日期 %s：在线 %d 张，有鸟 %d 张，有效物种 %d 张，无法判断 %d 张；%s。" % (
+            latest.get("date") or "", latest.get("photos") or 0, latest.get("birds") or 0,
+            latest.get("valid") or 0, latest.get("unresolved") or 0, sp))
+    else:
+        tips.append("2. 当前没有有鸟记录。")
+    tips += [
+        "3. 表 1 底部「合计」= 该日期所有有效物种照片数；与「按日期汇总」的有效物种照片数一致。",
+        "4. 本工作簿由 species_calendar.py 生成；库内同时有 SQL 视图 v_species_date / v_date_species。",
+    ]
+    return tips
+
+
 def write_workbook(data, path):
     """生成排版好的 Excel 工作簿（说明 + 2 张时间表 + 2 张汇总）。"""
     from openpyxl import Workbook
@@ -455,12 +480,8 @@ def write_workbook(data, path):
     r += 1
     ws.cell(row=r, column=1, value="读表提示").font = Font(name=FONT, size=12, bold=True, color="1F4E78")
     r += 1
-    tips = [
-        "1. 表 1 只列「有有效物种记录」的日期；无有效物种的日期（如 2026-11-13 仅 3 张无法判断）不占矩阵列，但在「按日期汇总」可见。",
-        "2. 2026-12-24 为本批新增：211 张新照片，35 张有鸟；红耳鹎 30 张、鹊鸲 1 张、无法判断 4 张（含 3 张暗色柱状物误检）。",
-        "3. 表 1 底部「合计」= 该日期所有有效物种照片数；与「按日期汇总」的 有效物种照片数 一致。",
-        "4. 本工作簿由 species_calendar.py 生成；库内同时有 SQL 视图 v_species_date / v_date_species。",
-    ]
+    # 读表提示必须根据当前数据生成，不能把某一批的统计写死进每次导出的工作簿。
+    tips = workbook_tips(data)
     for t in tips:
         ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=8)
         c = ws.cell(row=r, column=1, value=t)

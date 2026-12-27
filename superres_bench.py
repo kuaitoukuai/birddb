@@ -86,6 +86,8 @@ SPANDREL_MODELS = {
 }
 
 # 21276 的 natural 成片裁切是 820x606；以下 ROI 坐标都相对这张裁切。
+# DEFAULT_PATCHES 只对这个 photo id 的裁切尺寸/构图成立；换照片必须显式给 --patches-json。
+DEFAULT_PHOTO_ID = 21276
 # detail=[cx, cy] 是该 patch 内 80x80 细节窗口的中心（输入坐标，输出上对应 320x320 的 1:1 像素块）。
 DEFAULT_PATCHES = [
     {"name": "head256", "x": 70, "y": 50, "size": 256, "detail": [153, 42]},   # eye at natural (223,92)
@@ -287,10 +289,11 @@ def build_natural_crop(db, photo_id, pad=0.15, profile="natural"):
     return finished, photo, roi, finfo, decode_ms
 
 
-def make_sheet(out_dir, prefix, patch, panels, detail_xy, detail_size=80, panel_w=320):
+def make_sheet(out_dir, prefix, patch, panels, detail_xy, detail_size=80, panel_w=320,
+               photo_id=DEFAULT_PHOTO_ID):
     path = os.path.join(out_dir, "%scompare_%s.jpg" % (prefix, patch["name"]))
-    title = "photo 21276 natural crop - patch %s (%dx%d @ %d,%d) - CPU threads fixed" % (
-        patch["name"], patch["size"], patch["size"], patch["x"], patch["y"])
+    title = "photo %s natural crop - patch %s (%dx%d @ %d,%d) - CPU threads fixed" % (
+        photo_id, patch["name"], patch["size"], patch["size"], patch["x"], patch["y"])
     PE._write_showcase_sheet(path, title, panels, detail_xy, detail_size=detail_size, panel_w=panel_w)
     return path
 
@@ -299,7 +302,12 @@ def run_bench(args):
     import torch
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
-    prefix = args.prefix
+    if not args.patches_json and int(args.photo_id) != DEFAULT_PHOTO_ID:
+        raise ValueError("DEFAULT_PATCHES 只适用于 photo %d 的 natural 裁切；--photo-id=%s "
+                         "必须同时给 --patches-json（否则会裁错 ROI/覆盖别人的证据）"
+                         % (DEFAULT_PHOTO_ID, args.photo_id))
+    # prefix 只做文件名：清洗分隔符/上跳，并把 photo id 编进去，换照片不会覆盖旧产物。
+    prefix = "%s%s_" % (PE._safe_prefix(args.prefix, default="p4_"), int(args.photo_id))
     t_start = time.time()
 
     # 环境
@@ -354,6 +362,9 @@ def run_bench(args):
     if args.patches_json:
         with open(args.patches_json, "r", encoding="utf-8-sig") as f:
             patches = json.load(f)
+    elif int(args.photo_id) != DEFAULT_PHOTO_ID:
+        raise ValueError("DEFAULT_PATCHES 只适用于 photo %d；--photo-id=%s 必须同时给 --patches-json"
+                         % (DEFAULT_PHOTO_ID, args.photo_id))
     patch_meta = []
     patch_inputs = {}
     for spec in patches:
@@ -462,7 +473,7 @@ def run_bench(args):
             if not info:
                 continue
             print("  run %s × %s ..." % (name, key), flush=True)
-            out, warm_ms, times_ms = timed(lambda: info["runner"](patch),
+            out, warm_ms, times_ms = timed(lambda info=info, patch=patch: info["runner"](patch),
                                           warmup=args.warmup, runs=args.runs)
             if out.shape[:2] != (s * 4, s * 4):
                 raise RuntimeError("%s on %s 输出尺寸 %s != %dx%d" % (key, name, out.shape[:2], s * 4, s * 4))
@@ -504,7 +515,8 @@ def run_bench(args):
             row = next(r for r in results if r["patch"] == name and r["model"] == key and not r["baseline"])
             panels.append(("%s · %.1fs" % (info["short"], row["median_ms"] / 1000.0), outputs[(name, key)]))
         try:
-            sp = make_sheet(out_dir, prefix, spec, panels, (dx, dy), detail_size=dsize, panel_w=320)
+            sp = make_sheet(out_dir, prefix, spec, panels, (dx, dy), detail_size=dsize, panel_w=320,
+                            photo_id=args.photo_id)
             sheets.append({"patch": name, "path": sp, "detail_xy": [dx, dy], "detail_size": dsize,
                            "panels": [p[0] for p in panels]})
             print("  sheet %s" % sp)
@@ -591,7 +603,7 @@ def run_bench(args):
 def main():
     ap = argparse.ArgumentParser(description="Real-ESRGAN vs SwinIR/SPAN 同输入 CPU 超分对照")
     ap.add_argument("--db", default=PE.DEFAULT_DB)
-    ap.add_argument("--photo-id", type=int, default=21276)
+    ap.add_argument("--photo-id", type=int, default=DEFAULT_PHOTO_ID)
     ap.add_argument("--out-dir", required=False, default=None, help="证据输出目录（强烈建议显式指定）")
     ap.add_argument("--prefix", default="p4_", help="输出文件前缀（默认 p4_）")
     ap.add_argument("--threads", type=int, default=4, help="所有模型统一的 CPU 线程数（默认 4）")
@@ -608,6 +620,9 @@ def main():
     if a.download_only:
         ensure_spandrel_weights()
         return
+    if int(a.photo_id) != DEFAULT_PHOTO_ID and not a.patches_json:
+        ap.error("DEFAULT_PATCHES 只适用于 photo %d；--photo-id=%s 需要同时给 --patches-json"
+                 % (DEFAULT_PHOTO_ID, a.photo_id))
     if not a.out_dir:
         ap.error("必须显式指定 --out-dir（证据/图片输出目录）")
     run_bench(a)

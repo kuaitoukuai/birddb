@@ -84,15 +84,20 @@ def _fake_rt(tmp_path):
 
 def test_output_filename_is_deterministic_and_separate():
     j = {"source": r"D:\pics\9L5A1695.CR2", "photo_id": 15597}
-    a = RD.output_filename(j, "jpeg")
-    b = RD.output_filename(j, "jpeg")
-    assert a == b == "15597_9L5A1695_rt.jpg"
-    assert RD.output_filename(j, "tiff16") == "15597_9L5A1695_rt.tif"
+    a = RD.output_filename(j, "jpeg", 95, "profile-sha-a")
+    b = RD.output_filename(j, "jpeg", 95, "profile-sha-a")
+    assert a == b and a.startswith("15597_9L5A1695_rt_") and a.endswith(".jpg")
+    assert "profile-sha-a" not in a          # sha 被摘要，不直接进文件名
+    assert RD.output_filename(j, "tiff16", 95, "profile-sha-a").endswith(".tif")
+    # 缓存键含 quality 与 profile sha256：任一变化 → 新名字（不会静默复用旧成片）
+    assert RD.output_filename(j, "jpeg", 96, "profile-sha-a") != a
+    assert RD.output_filename(j, "jpeg", 95, "profile-sha-b") != a
+    assert RD.output_filename(j, "jpeg", 95, "") != a
     assert a != j["source"] and not a.lower().endswith(".cr2")
     r = {"source": r"D:\other\9L5A1695.CR2", "photo_id": None}
     q = {"source": r"D:\pics\9L5A1695.CR2", "photo_id": None}
-    assert RD.output_filename(r) != RD.output_filename(q)  # 同 stem 不同路径不碰名
-    assert RD.output_filename({"source": r"D:\x\bad:name?.CR2", "photo_id": 7}) == "7_bad_name__rt.jpg"
+    assert RD.output_filename(r, "jpeg", 95, "x") != RD.output_filename(q, "jpeg", 95, "x")  # 同 stem 不同路径不碰名
+    assert RD.output_filename({"source": r"D:\x\bad:name?.CR2", "photo_id": 7}, "jpeg", 95, "x").startswith("7_bad_name__rt_")
 
 
 def test_db_inputs_readonly_and_path_rejections(tmp_path):
@@ -245,3 +250,90 @@ def test_explicit_ids_csv_form_and_db_in_cli(tmp_path, capsys):
     assert [j["photo_id"] for j in man["jobs"]] == [1, 2]
     assert all(j["status"] == "ok" for j in man["jobs"])
     assert all(Path(j["output"]).parent == out.resolve() for j in man["jobs"])
+
+
+def _read_manifest(out):
+    return json.loads((Path(out) / RD.MANIFEST_NAME).read_text(encoding="utf-8"))
+
+
+def _fake_rt_partial(tmp_path):
+    """假 CLI：先往 -O 目标写一半再 exit 3（模拟崩溃/超时留下残缺文件）。"""
+    script = tmp_path / "fake_rt_partial.py"
+    script.write_text(
+        "import sys, pathlib\n"
+        "a=sys.argv[1:]\n"
+        "if '-v' in a:\n    print('RawTherapee 5.13-fake'); sys.exit(0)\n"
+        "out=pathlib.Path(a[a.index('-O')+1])\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_bytes(b'PARTIAL-ONLY')\n"
+        "print('crash after partial write', file=sys.stderr)\n"
+        "sys.exit(3)\n", encoding="utf-8")
+    exe = tmp_path / "rawtherapee-cli-partial.cmd"
+    exe.write_text('@echo off\r\n"%s" "%s" %%*\r\n' % (sys.executable, str(script)), encoding="ascii")
+    profile = tmp_path / "profiles2" / RD.DEFAULT_PROFILE_NAME
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text("[Exposure]\n", encoding="utf-8")
+    return exe, profile
+
+
+def test_existing_garbage_output_without_manifest_is_regenerated(tmp_path, capsys):
+    """上次没有成功记录（崩溃残留/手放文件）不能被 skip；要重新生成并原子替换。"""
+    exe, profile, _ = _fake_rt(tmp_path)
+    raw = tmp_path / "bird.CR2"
+    raw.write_bytes(b"raw")
+    out = tmp_path / "out"
+    out.mkdir()
+    jobs = RD.resolve_jobs(raws=[str(raw)], out_dir=out, quality=95,
+                           profile_sha256=RD._sha256(profile))
+    target = Path(jobs[0]["output"])
+    target.write_bytes(b"PARTIAL-ONLY")        # 没有 manifest 的垃圾输出
+    rc = RD.main(["--raw", str(raw), "--exe", str(exe), "--out-dir", str(out)])
+    capsys.readouterr()
+    assert rc == 0
+    man = _read_manifest(out)
+    assert man["ok"] == 1 and man["skipped"] == 0
+    assert b"FAKE-RT-OUTPUT" in target.read_bytes()
+    assert list(out.glob("*.part*")) == []
+
+
+def test_skip_requires_matching_manifest_size(tmp_path, capsys):
+    exe, profile, _ = _fake_rt(tmp_path)
+    raw = tmp_path / "bird.CR2"
+    raw.write_bytes(b"raw")
+    out = tmp_path / "out"
+    args = ["--raw", str(raw), "--exe", str(exe), "--out-dir", str(out)]
+    assert RD.main(args) == 0
+    capsys.readouterr()
+    man = _read_manifest(out)
+    target = Path(man["jobs"][0]["output"])
+    # 第二次：manifest ok + 大小/哈希一致 → skipped
+    assert RD.main(args) == 0
+    capsys.readouterr()
+    assert _read_manifest(out)["skipped"] == 1
+    # 把输出截断（模拟被别的进程改坏）→ 不能 skip，应重新生成
+    target.write_bytes(target.read_bytes()[:5])
+    assert RD.main(args) == 0
+    capsys.readouterr()
+    man3 = _read_manifest(out)
+    assert man3["ok"] == 1 and man3["skipped"] == 0
+    assert target.stat().st_size == man3["jobs"][0]["bytes"] > 5
+
+
+def test_failed_run_cleans_part_tmp_and_never_replaces_final(tmp_path, capsys):
+    exe, profile = _fake_rt_partial(tmp_path)
+    raw = tmp_path / "bird.CR2"
+    raw.write_bytes(b"raw")
+    out = tmp_path / "out"
+    rc = RD.main(["--raw", str(raw), "--exe", str(exe), "--out-dir", str(out)])
+    capsys.readouterr()
+    assert rc == 1
+    man = _read_manifest(out)
+    assert man["failed"] == 1 and man["ok"] == 0
+    assert list(out.glob("*.part*")) == []          # tmp 与 tmp.pp3 都清掉
+    assert list(out.glob("*_rt_*.jpg")) == []       # 残缺内容没有变成正式输出
+    # 重跑仍会尝试，不会因为 manifest 里有 failed / 有残缺 tmp 就 skipped
+    rc2 = RD.main(["--raw", str(raw), "--exe", str(exe), "--out-dir", str(out)])
+    capsys.readouterr()
+    assert rc2 == 1
+    man2 = _read_manifest(out)
+    assert man2["failed"] == 1 and man2["skipped"] == 0
