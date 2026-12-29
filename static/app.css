@@ -358,3 +358,34 @@ input[type=number]{width:64px}
   #calHint{display:none}
   .cal-scroll{max-height:none}
 }
+
+/* ---------- 人工星级 1-5 ---------- */
+.star-badge{position:absolute;left:5px;top:26px;padding:0 6px;border-radius:4px;font-size:10.5px;
+            background:#e6a100e6;color:#1b1400;font-weight:700;line-height:17px;z-index:2}
+.cstars{display:flex;align-items:center;gap:2px;margin-top:3px;font-size:13px;line-height:16px}
+.cstars .s{cursor:pointer;color:var(--fg4);transition:color .08s;user-select:none}
+.cstars .s.on{color:#e6a100}
+.cstars .s:hover{color:#f5c542}
+.cstars .clr{margin-left:auto;font-size:10px;color:var(--fg4);cursor:pointer;padding:0 3px;border-radius:3px}
+.cstars .clr:hover{color:var(--fg);background:var(--btn)}
+.lbstars{display:inline-flex;align-items:center;gap:2px;padding:2px 8px;border-radius:6px;background:var(--bg2);border:1px solid var(--bd2)}
+.lbstars .s{font-size:17px;line-height:20px;color:var(--fg4);cursor:pointer;padding:0 2px;user-select:none}
+.lbstars .s.on{color:#f0b400}
+.lbstars .s:hover{color:#ffd166}
+.lbstars .clr{font-size:11px;color:var(--fg3);margin-left:4px;cursor:pointer}
+.lbstars .clr:hover{color:var(--bad)}
+#starmodal{position:fixed;inset:0;background:#000a;z-index:90;display:none;align-items:center;justify-content:center}
+#starmodal.show{display:flex}
+#starBox{background:var(--bg2);border:1px solid var(--bd2);border-radius:12px;padding:14px 18px 18px;width:470px;max-width:94vw;max-height:88vh;overflow:auto;color:var(--fg)}
+#starBoxBar{display:flex;align-items:center;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--bd2);margin-bottom:12px}
+#starBoxBar .nm{font-weight:600;font-size:13.5px}
+.sm-dist{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:10px 0 14px}
+.sm-dc{background:var(--btn);border-radius:7px;padding:7px 4px;text-align:center}
+.sm-dc .n{font-size:16px;font-weight:700;color:#e6a100}
+.sm-dc .k{font-size:10.5px;color:var(--fg3);margin-top:2px}
+.sm-form{display:grid;grid-template-columns:110px 1fr;gap:8px 10px;align-items:center;font-size:12px;margin-bottom:14px}
+.sm-form select{width:100%}
+.sm-actions{display:flex;flex-wrap:wrap;gap:8px}
+.sm-actions button{flex:1;padding:8px 10px;white-space:nowrap}
+.sm-actions button.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+.sm-note{font-size:11px;color:var(--fg3);line-height:1.6;margin-top:10px}

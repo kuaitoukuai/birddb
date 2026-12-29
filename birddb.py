@@ -347,6 +347,9 @@ MIGRATE_COLS = {
     "topiq": "REAL", "topiq_at": "TEXT",
     "q_bright": "REAL", "q_clip_hi": "REAL", "q_clip_lo": "REAL",
     "q_contrast": "REAL", "q_noise": "REAL", "q_sharp": "REAL", "q_at": "TEXT",
+    # 人工星级（1-5 星，0=未标星）：用于人工精选与导出 PDF 精选集
+    "stars": "INTEGER NOT NULL DEFAULT 0",
+    "star_at": "TEXT",
 }
 def connect(db):
     con = sqlite3.connect(db, timeout=60)

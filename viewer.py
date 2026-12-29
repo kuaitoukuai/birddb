@@ -520,6 +520,18 @@ def _build_where(a):
         where.append("l.verdict=?")
         args.append(vd)
 
+    # 人工星级筛选：stars=0..5 精确（0=未标星）、star_min / star_max 区间
+    if _has_stars():
+        sx = (a.get("stars") or "").strip()
+        if sx.lstrip("-").isdigit() and 0 <= int(sx) <= 5:
+            where.append("COALESCE(p.stars,0)=?")
+            args.append(int(sx))
+        for key, op in (("star_min", ">="), ("star_max", "<=")):
+            sv = (a.get(key) or "").strip()
+            if sv.lstrip("-").isdigit() and 0 <= int(sv) <= 5:
+                where.append("COALESCE(p.stars,0) %s ?" % op)
+                args.append(int(sv))
+
     d1, d2 = norm_date(a.get("date_from")), norm_date(a.get("date_to"))
     if d1:
         where.append(DATE_EXPR + " >= ?")
@@ -760,7 +772,23 @@ ORDER_MAP = {
     "head": "p.q_head DESC NULLS LAST, p.id",
     "iso": "p.iso DESC NULLS LAST, p.id",
     "name": "p.name ASC",
+    "stars": "COALESCE(p.stars,0) DESC, p.score_final DESC NULLS LAST, p.score DESC NULLS LAST, p.id",
 }
+
+# 老库可能尚未跑过 birddb.connect 补列，防御性检查 photos.stars 是否存在
+_stars_col_ok = {}
+
+
+def _has_stars():
+    try:
+        if DB not in _stars_col_ok:
+            cc = sqlite3.connect(DB, timeout=10)
+            cols = {r[1] for r in cc.execute("PRAGMA table_info(photos)")}
+            cc.close()
+            _stars_col_ok[DB] = "stars" in cols
+        return _stars_col_ok[DB]
+    except Exception:
+        return False
 
 
 @app.route("/api/list")
@@ -811,9 +839,9 @@ def api_list():
                p.ai_light,p.ai_eye_contact,p.ai_env,p.ai_bg_clean,p.ai_plumage_cat,
                p.ai_extra2_at,p.ai_aes_norm,p.ai_aes_in_group,
                p.ai_protect_src,p.ai_rarity_src,p.ai_species_meta_at,
-               l.verdict,l.species
+               %s AS stars, l.verdict,l.species
         FROM photos p LEFT JOIN labels l ON l.photo_id=p.id
-        %s ORDER BY %s LIMIT ? OFFSET ?""" % (w, order),
+        %s ORDER BY %s LIMIT ? OFFSET ?""" % ("COALESCE(p.stars,0)" if _has_stars() else "0", w, order),
         args + [size, (page - 1) * size]).fetchall()
     c.close()
 
@@ -864,6 +892,7 @@ def api_list():
             "ai_protect_src": d["ai_protect_src"], "ai_rarity_src": d["ai_rarity_src"],
             "ai_species_meta_at": d["ai_species_meta_at"],
             "verdict": d["verdict"], "label_species": d["species"],
+            "stars": d.get("stars") or 0,
             "sp_show": sp_show, "sp_p_show": sp_p_show,
         })
     data = {"total": total, "page": page, "size": size, "model": mk, "items": items}
@@ -982,9 +1011,10 @@ def api_export():
                p.species_alt,p.species_alt_p,p.species_final,p.species_final_src,
                p.action,p.flight_p,p.q_head,p.head_sharp,
                p.eye_l_vis,p.eye_r_vis,p.beak_vis,
-               p.iso,p.shutter,p.fnum,p.focal,p.q_focus,p.conf,l.verdict,l.species,p.path
+               p.iso,p.shutter,p.fnum,p.focal,p.q_focus,p.conf,l.verdict,l.species,p.path,
+               %s AS stars
         FROM photos p LEFT JOIN labels l ON l.photo_id=p.id
-        %s ORDER BY %s""" % (w, order), args).fetchall()
+        %s ORDER BY %s""" % ("COALESCE(p.stars,0)" if _has_stars() else "0", w, order), args).fetchall()
     c.close()
     buf = io.StringIO()
     wr = csv.writer(buf)
@@ -996,7 +1026,7 @@ def api_export():
                  "动作", "飞版概率", "头部锐度", "头部锐度原始",
                  "左眼可见", "右眼可见", "喙可见",
                  "ISO", "快门", "光圈", "焦距", "对焦锐度",
-                 "检测置信", "标注结论", "标注物种", "完整路径"])
+                 "检测置信", "标注结论", "标注物种", "完整路径", "星级"])
     for r in rows:
         wr.writerow([r["id"], r["name"], r["shot_at"], r["group_id"], r["status"], r["score"], r["score_final"],
                      r["box_long"], r["species_ens"], r["species_ens_p"],
@@ -1009,7 +1039,7 @@ def api_export():
                      r["eye_l_vis"], r["eye_r_vis"], r["beak_vis"],
                      r["iso"], r["shutter"],
                      r["fnum"], r["focal"], r["q_focus"], r["conf"], r["verdict"],
-                     r["species"], r["path"]])
+                     r["species"], r["path"], r["stars"] or 0])
     out = buf.getvalue()
     fn = "筛选导出_%s_%d条.csv" % (datetime.now().strftime("%Y%m%d_%H%M%S"), len(rows))
     return Response("\ufeff" + out, mimetype="text/csv",
@@ -1082,6 +1112,90 @@ def api_label():
     c.commit()
     c.close()
     return jsonify({"ok": True})
+
+
+# ============================== 人工星级 1-5 与星标精选导出 ==============================
+
+@app.route("/api/star", methods=["POST"])
+def api_star():
+    d = request.get_json(force=True, silent=True) or {}
+    if d.get("id") is not None:
+        ids = [d["id"]]
+    elif isinstance(d.get("ids"), list):
+        ids = d["ids"]
+    else:
+        ids = []
+    try:
+        ids = [int(x) for x in ids][:500]
+        st = int(d.get("stars"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "id / stars 参数格式错误"}), 400
+    if not ids or st not in (0, 1, 2, 3, 4, 5):
+        return jsonify({"ok": False, "msg": "缺少有效照片 id，或星级不在 0-5 之间"}), 400
+    if not _has_stars():
+        # 触发 MIGRATE_COLS 自动补列
+        birddb.connect(DB).close()
+        _stars_col_ok[DB] = True
+    now = datetime.now().isoformat(timespec="seconds")
+    c = con()
+    found = 0
+    for pid in ids:
+        cur = c.execute("UPDATE photos SET stars=?, star_at=? WHERE id=?",
+                        (st, now if st > 0 else None, pid))
+        found += cur.rowcount or 0
+    c.commit()
+    c.close()
+    return jsonify({"ok": True, "stars": st, "updated": found, "ids": ids})
+
+
+@app.route("/api/star_stats")
+def api_star_stats():
+    counts = {str(i): 0 for i in range(6)}
+    if _has_stars():
+        c = con()
+        for k, n in c.execute("SELECT COALESCE(stars,0) s, COUNT(*) n FROM photos WHERE online=1 GROUP BY s"):
+            counts[str(int(k or 0))] = n
+        c.close()
+    total_starred = sum(n for k, n in counts.items() if k != "0")
+    return jsonify({"ok": True, "counts": counts, "total_starred": total_starred})
+
+
+@app.route("/starred_album.html")
+def starred_album_html():
+    import starred_album as SA
+    min_stars = request.args.get("min_stars", "1")
+    try:
+        min_stars = min(5, max(1, int(min_stars)))
+    except ValueError:
+        min_stars = 1
+    order = request.args.get("order", "stars")
+    per_page = 1 if request.args.get("per_page") == "1" else 2
+    rows = SA.load_starred(DB, min_stars=min_stars, group_by=order)
+    html = SA.build_album_html(rows, min_stars=min_stars, per_page=per_page, group_by=order)
+    return Response(html, mimetype="text/html; charset=utf-8")
+
+
+@app.route("/api/starred.pdf")
+@app.route("/api/starred_pdf")
+def api_starred_pdf():
+    import starred_album as SA
+    min_stars = request.args.get("min_stars", "1")
+    try:
+        min_stars = min(5, max(1, int(min_stars)))
+    except ValueError:
+        min_stars = 1
+    order = request.args.get("order", "stars")
+    per_page = 1 if request.args.get("per_page") == "1" else 2
+    rows = SA.load_starred(DB, min_stars=min_stars, group_by=order)
+    if not rows:
+        return jsonify({"ok": False, "msg": "还没有符合条件的星标照片（请先给照片标 1-5 星）"}), 400
+    out_dir = os.path.join(HERE, "_starred_album")
+    os.makedirs(out_dir, exist_ok=True)
+    fn = "星标精选集_%s星以上_%s.pdf" % ("%d" % min_stars, datetime.now().strftime("%Y%m%d_%H%M%S"))
+    out_pdf = os.path.join(out_dir, fn)
+    SA.export_pdf(DB, out_pdf, min_stars=min_stars, order=order, per_page=per_page)
+    return send_file(out_pdf, mimetype="application/pdf", as_attachment=True,
+                     download_name=fn)
 
 
 @app.route("/api/knowledge")

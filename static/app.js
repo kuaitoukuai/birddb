@@ -22,7 +22,7 @@ const FILTERS = ['f_status','f_verdict','f_date_from','f_date_to','f_final_min',
   'f_has_arb','f_arb_vote','f_arb_conf_min','f_arb_stab_min',
   'f_ai_age','f_ai_sex','f_ai_pose','f_ai_habitat','f_ai_quality',
   'f_ai_resident','f_ai_protect','f_ai_rarity','f_ai_light','f_ai_comp','f_ai_env',
-  'f_aesthetic_min','f_bgclean_min'];
+  'f_aesthetic_min','f_bgclean_min','f_stars'];
 // has_extra / has_extra2 / 美学归一化 / 组内最佳帧 都由 chips 按钮设置，无下拉框
 let HAS_EXTRA = '', HAS_EXTRA2 = '', AESNORM = '', BEST_FRAME = '';
 
@@ -43,6 +43,10 @@ function params(extra){
     f_ai_light:'ai_light', f_ai_comp:'ai_comp', f_ai_env:'ai_env',
     f_aesthetic_min:'aesthetic_min', f_bgclean_min:'bgclean_min'};
   for(const id in map){ const v=val(id); if(v!=='') p.set(map[id], v); }
+  const sv = val('f_stars');
+  if(sv === 'any') p.set('star_min', '1');
+  else if(sv.indexOf('ge') === 0) p.set('star_min', sv.slice(2));
+  else if(sv !== '') p.set('stars', sv);
   if(HAS_EXTRA) p.set('has_extra', HAS_EXTRA);
   if(HAS_EXTRA2) p.set('has_extra2', HAS_EXTRA2);
   if(AESNORM) p.set('aesnorm_min', AESNORM);
@@ -109,17 +113,79 @@ async function load(){
     const ph = x.online
       ? '<img class="ph" loading="lazy" src="/thumb/'+x.id+'">'
       : '<div class="ph miss">源文件已失效</div>';
+    const starTag = (x.stars||0) > 0 ? '<div class="star-badge">★'+x.stars+'</div>' : '';
     const when = (x.shot_at||'').replace(/^(\d{4}):(\d\d):(\d\d)\s*/,'$1-$2-$3 ');
-    return '<div class="card" data-i="'+i+'" onclick="openLb('+i+')">'+ph+tag+sc+
+    return '<div class="card" data-i="'+i+'" onclick="openLb('+i+')">'+ph+tag+starTag+sc+
       '<div class="meta"><div class="nm">'+esc(x.name)+'</div>'+
       '<div class="sp">'+sp+'</div>'+
       '<div class="ex">G'+esc(x.group_id||0)+' · '+esc(when.slice(5,16))+'</div>'+
       '<div class="ex">'+esc(x.shutter||'—')+' · ISO '+esc(x.iso!=null?x.iso:'—')+
         (x.box_long?' · '+Math.round(x.box_long)+'px':'')+
         (x.q_head?' · 头'+Math.round(x.q_head):'')+'</div>'+
+      starsRowHtml(x, i)+
       (mb || '')+'</div></div>';
   }).join('');
   renderPager(pages);
+}
+
+function starsRowHtml(x, i){
+  const st = x.stars || 0;
+  let s = '';
+  for(let n=1; n<=5; n++)
+    s += '<span class="s'+(n<=st?' on':'')+'" data-star="'+n+'" title="标为 '+n+' 星" onclick="event.stopPropagation(); setCardStar('+i+','+n+')">★</span>';
+  s += '<span class="clr" title="'+(st>0?'清除星级':'点击上方星星标 1-5 星')+'" onclick="event.stopPropagation(); setCardStar('+i+',0)">'+(st>0?'清除':'标星')+'</span>';
+  return '<div class="cstars" id="cstars_'+i+'">'+s+'</div>';
+}
+
+function renderLbStars(){
+  const box = $('lbStars'); if(!box) return;
+  const x = S.items[S.cur]; if(!x){ box.innerHTML = ''; return; }
+  const st = x.stars || 0;
+  let h = '<span class="dim" style="font-size:11px;margin-right:2px">星级</span>';
+  for(let n=1; n<=5; n++)
+    h += '<span class="s'+(n<=st?' on':'')+'" data-star="'+n+'" title="标为 '+n+' 星（键盘 '+n+'）">★</span>';
+  h += '<span class="clr" title="清除星级（键盘 0）">清除</span>';
+  box.innerHTML = h;
+}
+
+function syncItemStars(pid, st){
+  S.items.forEach((it, idx)=>{
+    if(it.id !== pid) return;
+    it.stars = st;
+    const card = document.querySelector('.card[data-i="'+idx+'"]');
+    if(card){
+      let b = card.querySelector('.star-badge');
+      if(st > 0){
+        if(!b){ b = document.createElement('div'); b.className = 'star-badge'; card.appendChild(b); }
+        b.textContent = '★' + st;
+      } else if(b){ b.remove(); }
+    }
+    const row = $('cstars_' + idx);
+    if(row) row.outerHTML = starsRowHtml(it, idx);
+  });
+  if(S.cur >= 0 && S.items[S.cur] && S.items[S.cur].id === pid) renderLbStars();
+}
+
+async function postStar(pid, st){
+  const r = await fetch('/api/star', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id:pid, stars:st})});
+  const d = await r.json();
+  if(!r.ok || !d.ok){ toast(d.msg || '星级保存失败'); return false; }
+  syncItemStars(pid, st);
+  return true;
+}
+
+async function setStar(st){
+  if(S.cur < 0 || !S.items[S.cur]) return;
+  const ok = await postStar(S.items[S.cur].id, st);
+  if(ok) toast(st > 0 ? ('已标 ' + st + ' 星' + (st>=4 ? '，入选星标精选' : '')) : '已清除星级');
+}
+
+async function setCardStar(i, st){
+  const x = S.items[i]; if(!x) return;
+  const ok = await postStar(x.id, st);
+  if(ok) toast((st > 0 ? ('#'+x.id+' 已标 '+st+' 星') : ('#'+x.id+' 已清除星级')) +
+               (val('f_stars') ? '（当前有星级筛选，可重新选择筛选条件刷新列表）' : ''));
 }
 
 function renderPager(pages){
@@ -201,6 +267,8 @@ function upgradeIfNeeded(){
 }
 
 async function openLb(i){
+  // 从搜索框点击卡片进大图时主动让 input 失焦，保证 P/X/U、1-5 星级等快捷键立即可用
+  if(document.activeElement && document.activeElement.blur) document.activeElement.blur();
   S.cur = i;
   const x = S.items[i];
   $('lb').classList.add('show');
@@ -218,6 +286,7 @@ async function openLb(i){
   S.loadedMax = 0; S.loading = false;
   S.enhList = []; S.enh = null; S.showingEnhanced = false;
   renderEnhancements({enhancements:[]});
+  renderLbStars();
   loadBig(2400);
   await loadDetail(x.id);
 }
@@ -227,6 +296,10 @@ async function loadDetail(pid){
   try { d = await (await fetch('/api/detail/'+pid)).json(); }
   catch(e){ return; }
   if(!d.ok){ $('lb_species').innerHTML='<h3>详情</h3><div style="color:var(--bad)">'+esc(d.msg||'读取失败')+'</div>'; return; }
+  if(S.cur >= 0 && S.items[S.cur] && S.items[S.cur].id === pid){
+    const srvStars = (d.photo && d.photo.stars) || 0;
+    if((S.items[S.cur].stars || 0) !== srvStars) syncItemStars(pid, srvStars);
+  }
   S.enhList = d.enhancements || [];
   S.enh = S.enhList.length ? S.enhList[0] : null;
   S.showingEnhanced = false;
@@ -405,7 +478,8 @@ function scoreV2Html(p){
 function renderPhoto(d){
   const p = d.photo;
   const rows = [
-    ['ID', p.id], ['文件名', p.name], ['状态', p.status], ['在线', p.online?'是':'否（源文件失效）'],
+    ['ID', p.id], ['文件名', p.name], ['人工星级', (p.stars||0)>0 ? ('★'.repeat(p.stars)+'（'+p.stars+' 星）') : '未标星'], ['标星时间', p.star_at || ''],
+    ['状态', p.status], ['在线', p.online?'是':'否（源文件失效）'],
     ['拍摄时间', p.shot_at], ['连拍组', p.group_id],
     ['旧技术分 v1（L2 早期）', fmtN(p.score)], ['综合分 v2（全部细项后置）', fmtN(p.score_final)],
     ['综合分版本', p.score_final_ver], ['综合分计算时间', p.score_final_at],
@@ -640,6 +714,10 @@ document.addEventListener('keydown', e=>{
     if(e.key==='Escape'){ $('calendar').classList.remove('show'); e.preventDefault(); }
     return;
   }
+  if($('starmodal') && $('starmodal').classList.contains('show')){
+    if(e.key==='Escape'){ $('starmodal').classList.remove('show'); e.preventDefault(); }
+    return;
+  }
   if(!$('lb').classList.contains('show')){
     if(e.key==='ArrowRight'){ e.preventDefault(); goPage(S.page+1); }
     if(e.key==='ArrowLeft'){ e.preventDefault(); goPage(S.page-1); }
@@ -655,8 +733,10 @@ document.addEventListener('keydown', e=>{
   else if(k==='ArrowLeft'){ e.preventDefault(); step(-1); }
   else if(k==='+'||k==='='){ e.preventDefault(); zoom('in'); }
   else if(k==='-'){ e.preventDefault(); zoom('out'); }
-  else if(k==='0'){ e.preventDefault(); zoom('fit'); }
-  else if(k==='1'){ e.preventDefault(); zoom('one'); }
+  else if(k>='1' && k<='5'){ e.preventDefault(); setStar(parseInt(k,10)); }
+  else if(k==='0'){ e.preventDefault(); setStar(0); }
+  else if(k==='f'||k==='F'){ e.preventDefault(); zoom('fit'); }
+  else if(k==='z'||k==='Z'){ e.preventDefault(); zoom('one'); }
 });
 
 $('lbPrev').onclick = ()=>step(-1);
@@ -665,6 +745,10 @@ $('btn_close').onclick = closeLb;
 $('btn_kind').onclick = toggleKind;
 $('btn_enhance').onclick = enhanceCurrent;
 $('btn_show_enh').onclick = toggleEnhanced;
+$('lbStars').addEventListener('click', e=>{
+  if(e.target.dataset && e.target.dataset.star) setStar(parseInt(e.target.dataset.star, 10));
+  else if(e.target.classList && e.target.classList.contains('clr')) setStar(0);
+});
 document.querySelectorAll('#lbZoom button').forEach(b=>b.onclick=()=>zoom(b.dataset.zoom));
 document.querySelectorAll('#lbSide .acts button').forEach(b=>b.onclick=()=>setVerdict(b.dataset.v));
 $('btn_side').onclick = ()=>{ $('side').classList.toggle('hide'); if(S.cur<0) setTimeout(fitImage,60); };
@@ -673,7 +757,7 @@ $('btn_side').onclick = ()=>{ $('side').classList.toggle('hide'); if(S.cur<0) se
 ['f_status','f_verdict','f_model','f_species','f_has','f_agree','f_shutter','f_online','f_order',
  'f_action','f_eye','f_has_pose','f_has_arb','f_arb_vote',
  'f_ai_age','f_ai_sex','f_ai_pose','f_ai_habitat','f_ai_quality',
- 'f_ai_resident','f_ai_protect','f_ai_rarity','f_ai_light','f_ai_comp','f_ai_env']
+ 'f_ai_resident','f_ai_protect','f_ai_rarity','f_ai_light','f_ai_comp','f_ai_env','f_stars']
   .forEach(id=>$(id).addEventListener('change', ()=>{ if(id==='f_model') fillSpecies(); S.page=1; load(); }));
 ['f_date_from','f_date_to','f_final_min','f_final_max','f_score_min','f_score_max','f_conf_min','f_conf_max',
  'f_box_min','f_box_max','f_iso_min','f_iso_max','f_group','f_head_min','f_head_max',
@@ -766,6 +850,88 @@ $('btn_export').onclick = ()=>{
   const p = params(); p.set('page',1); p.set('size', 100000);
   window.open('/api/export?' + p.toString(), '_blank');
 };
+
+/* ---------------- 星标精选（统计 / 筛选 / CSV / PDF 导出） ---------------- */
+function smParams(){
+  const minStars = parseInt($('sm_min').value, 10) || 1;
+  const order = $('sm_order').value || 'stars';
+  const per = $('sm_per').value || '2';
+  const p = new URLSearchParams();
+  p.set('min_stars', String(minStars)); p.set('order', order); p.set('per_page', per);
+  return p;
+}
+
+async function openStarModal(){
+  $('starmodal').classList.add('show');
+  let st = {counts:{1:0,2:0,3:0,4:0,5:0}, total_starred:0};
+  try { st = await (await fetch('/api/star_stats')).json(); } catch(e){}
+  const c = st.counts || {};
+  let dist = '<div class="sm-dist">';
+  for(let n=5; n>=1; n--){
+    dist += '<div class="sm-dc"><div class="n">'+(c[n]||0)+'</div><div class="k">'+'★'.repeat(n)+'</div></div>';
+  }
+  dist += '</div>';
+  $('starModalBody').innerHTML =
+    '<div style="font-size:12px;color:var(--fg2)">在线照片已标星 <b style="color:#e6a100">'+((st.total_starred||0))+'</b> 张（快捷键：大图下按 1-5 打星、0 清除；缩略图卡片可直接点星星）</div>'+
+    dist +
+    '<div class="sm-form">'+
+      '<label>最低星级</label><select id="sm_min"><option value="1">≥1 星（全部星标）</option><option value="2">≥2 星</option><option value="3">≥3 星</option><option value="4">≥4 星</option><option value="5">仅 5 星</option></select>'+
+      '<label>排序方式</label><select id="sm_order"><option value="stars">按星级与综合分 ↓</option><option value="species">按物种分组</option><option value="time">按拍摄时间 ↑</option></select>'+
+      '<label>PDF 排版</label><select id="sm_per"><option value="2">每页 2 张（A4）</option><option value="1">每页 1 张大幅（A4）</option></select>'+
+    '</div>'+
+    '<div class="sm-actions">'+
+      '<button class="primary" id="star_pdf_go" title="把所选星级的照片生成为 A4 排版 PDF 精选集">导出 PDF 精选集</button>'+
+      '<button id="star_preview_go" title="在浏览器新标签页预览 HTML 版星标相册">预览相册</button>'+
+    '</div>'+
+    '<div class="sm-actions" style="margin-top:8px">'+
+      '<button id="star_filter_apply" title="在主列表中只显示所选星级的照片">在主列表筛选</button>'+
+      '<button id="star_csv_go" title="导出所选星级照片的 CSV 清单（含星级列）">导出 CSV 清单</button>'+
+    '</div>'+
+    '<div class="sm-note">提示：星级存在数据库 photos.stars 字段中（0=未标，1-5=星级），重启查看器不会丢失，也不会改变照片的 AI 评分。导出 CSV 若在「主列表筛选」后点顶部「导出筛选结果」也可。</div>';
+
+  $('starModal_close').onclick = ()=> $('starmodal').classList.remove('show');
+  $('starModal_close').style.display = '';
+  $('star_filter_apply').onclick = ()=>{
+    const m = parseInt($('sm_min').value, 10) || 1;
+    $('f_stars').value = m===1 ? 'any' : (m===5 ? '5' : 'ge'+m);
+    $('starmodal').classList.remove('show');
+    S.page = 1; load();
+  };
+  $('star_csv_go').onclick = ()=>{
+    const p = new URLSearchParams();
+    p.set('star_min', $('sm_min').value || '1'); p.set('order', 'stars');
+    window.open('/api/export?' + p.toString(), '_blank');
+  };
+  $('star_preview_go').onclick = ()=>{
+    window.open('/starred_album.html?' + smParams().toString(), '_blank');
+  };
+  $('star_pdf_go').onclick = async ()=>{
+    const btn = $('star_pdf_go');
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = '正在生成 PDF（解码原图中）…';
+    try{
+      const r = await fetch('/api/starred.pdf?' + smParams().toString());
+      const ct = (r.headers.get('Content-Type') || '').toLowerCase();
+      if(!r.ok || ct.indexOf('application/pdf') === -1){
+        let msg = '生成失败';
+        try { const j = await r.json(); msg = j.msg || msg; } catch(e){}
+        toast(msg); btn.disabled = false; btn.textContent = old; return;
+      }
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = '星标精选集.pdf';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=>URL.revokeObjectURL(url), 30000);
+      toast('PDF 精选集已生成并开始下载（'+(blob.size/1048576).toFixed(1)+' MB）');
+    }catch(e){
+      toast('生成 PDF 出错：' + (e.message || e));
+    }
+    btn.disabled = false; btn.textContent = old;
+  };
+}
+$('btn_star').onclick = openStarModal;
+$('starmodal').addEventListener('click', e=>{ if(e.target.id==='starmodal') $('starmodal').classList.remove('show'); });
 
 /* ---------------- 主题 ---------------- */
 const THEME_KEY = 'birdlib.theme';

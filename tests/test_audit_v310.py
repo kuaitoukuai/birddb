@@ -147,7 +147,8 @@ def test_manual_label_priority_clear_and_species_model_confidence(tmp_path, monk
     monkeypatch.setattr(viewer, "_CACHE_DIR", str(tmp_path / "vcache"))
     viewer._READ_CACHE.clear(); viewer._LIST_CACHE.clear()
     c = viewer.app.test_client()
-    pid = 15470
+    # 取当前默认排序首行做测试（避免数据复核/评分重算后某固定 id 不再是第 1 名）
+    pid = c.get("/api/list?size=1&status=bird&online=1").get_json()["items"][0]["id"]
     con = sqlite3.connect(db_copy)
     con.execute("INSERT OR REPLACE INTO labels(photo_id,species,verdict,by,at) VALUES(?,?,?,?,?)",
                 (pid, "人工测试种", "pick", "pytest", "now")); con.commit(); con.close()

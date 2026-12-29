@@ -63,3 +63,6 @@ desktop.ini
 rust-birddb/target/
 **/target/
 
+# 星标精选导出生成物
+_starred_album/
+

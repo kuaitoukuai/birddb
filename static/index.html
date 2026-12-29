@@ -31,6 +31,18 @@
         </select>
       </div>
 
+      <div class="grp"><label>人工星级（1-5星）</label>
+        <select id="f_stars" title="按手动标记的星级筛选，为星标精选 PDF 选片">
+          <option value="">全部星级</option>
+          <option value="any">已标星（≥1★）</option>
+          <option value="5">5 星（★★★★★）</option>
+          <option value="ge4">4 星及以上（≥4★）</option>
+          <option value="ge3">3 星及以上（≥3★）</option>
+          <option value="ge2">2 星及以上（≥2★）</option>
+          <option value="0">未标星</option>
+        </select>
+      </div>
+
       <div class="grp"><label>日期</label>
         <div class="row"><input type="date" id="f_date_from"><span class="sep">→</span><input type="date" id="f_date_to"></div>
         <div class="chips">
@@ -384,6 +396,7 @@
         <option value="head">按头部锐度</option>
         <option value="iso">按 ISO</option>
         <option value="name">按文件名</option>
+        <option value="stars">按星级（5星优先）↓</option>
       </select>
       <select id="f_size">
         <option value="48">48/页</option>
@@ -392,6 +405,7 @@
         <option value="240">240/页</option>
       </select>
       <button id="btn_export" title="把当前筛选结果导出 CSV">导出筛选结果</button>
+      <button id="btn_star" title="查看星标统计、按星级选片、导出星标 PDF 精选集">⭐ 星标精选</button>
       <button id="btn_know" title="查看鸟类识别知识库（AI 裁决沉淀的鉴别要点）">📚 知识库</button>
       <button id="btn_album" title="按物种浏览：每个物种一张封面 + 统计">🖼 物种相册</button>
       <button id="btn_calendar" title="物种拍摄时间表：按物种×日期 / 按日期×物种（含照片张数）">📅 时间表</button>
@@ -407,6 +421,7 @@
     <div id="lbBar">
       <span class="nm" id="lb_name">—</span>
       <span class="dim" id="lb_dim"></span>
+      <span class="lbstars" id="lbStars" title="点击标星；键盘 1-5 打星、0 清除（1:1 缩放改用 Z，适应窗口用 F）"></span>
       <span style="flex:1"></span>
       <button id="btn_show_enh" style="display:none" title="切换查看原始裁切与增强成片">看增强</button>
       <button id="btn_enhance" title="本机自动提亮/降噪/锐化；另存成片，不改原件和识别评分">✨ 增强</button>
@@ -420,8 +435,8 @@
       <button data-zoom="out">－</button>
       <span class="lv" id="lb_lv">100%</span>
       <button data-zoom="in">＋</button>
-      <button data-zoom="fit">适应</button>
-      <button data-zoom="one">1:1</button>
+      <button data-zoom="fit" title="适应窗口 (快捷键 F)">适应</button>
+      <button data-zoom="one" title="1:1 原尺寸 (快捷键 Z)">1:1</button>
       <button data-zoom="reset">居中</button>
     </div>
   </div>
@@ -499,6 +514,16 @@
       <span id="calHint"></span>
     </div>
     <div id="calendarBody"><div class="cal-none">加载中…</div></div>
+  </div>
+</div>
+<div id="starmodal">
+  <div id="starBox">
+    <div id="starBoxBar">
+      <span class="nm">⭐ 星标精选（为 PDF 精选集做人工标注）</span>
+      <span style="flex:1"></span>
+      <button id="starModal_close">关闭 ✕</button>
+    </div>
+    <div id="starModalBody"><div style="color:var(--fg3);padding:12px 0">加载统计…</div></div>
   </div>
 </div>
 <div id="toast"></div>

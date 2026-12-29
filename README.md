@@ -25,10 +25,11 @@
 - **v3.8.0 综合评分后置**：旧 `score` 是 L2 早期技术分（只含对焦/占比/检测置信/曝光）；真正的综合分 `score_final` 在鸟眼/姿态/美学/光线/构图/TOPIQ/物种可信度等全部完成后计算（六维权重透明可调）；看板默认按 v2 排序/筛选/展示拆解，旧分原值保留
 - **v3.9.0 P1–P4 落地**：① YOLO/BirdTrace/TOPIQ 可选 `--onnx`（ORT；OpenVINO 实验更快，默认 PT 不变）；② `birddb-rs 0.3.0` 原生写回 `group`/`score`，`birddb.py` `--engine auto` 自动派发（golden 全库 0 差异）；③ RawTherapee 5.13 真 RAW 开发包装 + 12 张 A/B；④ x4plus 支持 `--device auto|cpu|cuda` 与 `showcase` 精选流程，完成 SwinIR-M/SPAN CPU 实测对照（默认仍 x4v3）
 - **v3.10.0 全面审计 + 极限加速**：修 fresh-init 缺列、scan 源变污染旧标注/评分、pipeline `--db` 未生效、组内美学并列全员 100、旧 score_final 残留、清除标注不删/覆盖人工物种、label 同名写错、EXIF `--force` 不覆盖、看板口径混用、默认首屏空列表等 20+ 真 Bug；新增主列表复合索引 `(online,status,score_final DESC,score DESC,id)`（SQL 110→1.04ms=106×）、看板读模型落盘+启动预热（meta/report/stats/species/calendar CPU 0.4–1.1ms）、`/api/list` LRU、scan 改 `os.scandir` 并行（80.8s→0.85s 遍历≈95×，完整 scan 1.4s）、final_score 窄查询 2.2→0.77s
+- **v3.11.0 人工星级 1–5 与星标精选 PDF**：新增 `photos.stars / star_at`（schema v14，MIGRATE_COLS 幂等补列）；卡片直接点星、大图点星或按 `1`–`5` 打星（`0` 清除、`F` 适应、`Z` 1:1），左侧星级筛选、顶栏按星级排序、CSV 含星级；顶栏 `⭐ 星标精选` 一键导出带封面/目录的 A4 PDF 精选集（`starred_album.py`）。本版同时完成生产库新批次入库（USB 12-27/28、12-26 卡）、19 个疑似错种 40 组 AI 复核（有效物种 66→51）与棕腹仙鹟 5 帧连拍互证救回
 
 ---
 
-## 常用命令速查（v3.10.0）
+## 常用命令速查（v3.11.0）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -600,10 +601,25 @@ PYTHONIOENCODING=utf-8 "$PY" viewer.py --port 8765
 | `P` / `X` / `U` | 入选 / 剔除 / 存疑（标完自动前进） |
 | `Space` | 裁切 ↔ 全幅 |
 | `+` `-` | 放大 / 缩小 |
-| `0` / `1` | 适应窗口 / 1:1 |
+| `1` `2` `3` `4` `5` | **人工星级 1–5 星**（停留当前张，不自动跳走） |
+| `0` | **清除星级** |
+| `F` / `Z` | 适应窗口 / 1:1 原尺寸（原 0 / 1 快捷键改到 F / Z） |
 | `Esc` | 关闭大图 |
 
 标注直接写 `labels` 表，`export --use-labels` 可以原样导出。
+
+### 人工星级 1–5 与星标精选 PDF（v3.10.x）
+
+- **存在哪**：`photos.stars`（整数 0–5，0=未标）与 `photos.star_at`，由 `birddb.MIGRATE_COLS` 幂等补列；不影响评分、物种或 `labels`。
+- **怎么标**：缩略图卡片底部直接点星星（点 `清除` 归零）；或点开大图后点顶部星级条 / 按键盘 `1`–`5` 打星、`0` 清除。
+- **怎么筛**：左侧「人工星级」筛选（已标星 / 5 星 / ≥4 星 / ≥3 星 / ≥2 星 / 未标星）；顶栏排序新增「按星级（5星优先）」。
+- **怎么出精选 PDF**：顶栏 `⭐ 星标精选` 打开弹窗，看各级星级张数，选最低星级、排序（按星级 / 按物种分组 / 按时间）与每页 1 或 2 张，一键下载 A4 PDF 精选集；也可预览 HTML 或导出星标 CSV。
+- **接口与命令行**：
+  - `POST /api/star`：`{"id": 123, "stars": 4}` 或批量 `{"ids": [1,2], "stars": 5}`，`stars=0` 清除（合法范围 0–5，越界 400）
+  - `GET /api/star_stats`：各级星级在线张数统计
+  - 筛选参数：`stars=0..5`（精确）、`star_min=1..5` / `star_max=1..5`（区间）；`/api/list`、`/api/export` 均支持，CSV 末尾含 `星级` 列
+  - `GET /api/starred.pdf?min_stars=3&order=stars&per_page=2`（别名 `/api/starred_pdf`）：生成并下载 PDF；`GET /starred_album.html?...`：HTML 预览
+  - CLI：`python starred_album.py --min-stars 3 --order species --per-page 2 --out 精选.pdf`
 
 ### 物种显示优先级
 
