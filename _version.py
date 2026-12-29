@@ -4,7 +4,7 @@
 版本号规则见 CHANGELOG.md 第一节。
 """
 PROJECT = "鸟片库 · 拍鸟照片整理流水线"
-VERSION = "3.11.0"
+VERSION = "3.11.1"
 RELEASE_DATE = "2026-12-29"
 SCHEMA_VERSION = 14         # v3.11.0：photos.stars / star_at 人工星级两列（MIGRATE_COLS 幂等补列，无新表）
 STATUS = "stable"
@@ -12,9 +12,9 @@ STATUS = "stable"
 # 组件版本（各脚本独立演进时在这里登记）
 COMPONENTS = {
     # ---- 核心 ----
-    "birddb.py": "2.8.0",          # MIGRATE_COLS 补人工星级 stars/star_at（v3.11.0）；前版 2.7.0 scandir 并行扫描等
-    "viewer.py": "3.5.0",          # 人工星级 API/筛选/排序/CSV 列、星标 PDF 路由与入口（v3.11.0）
-    "starred_album.py": "1.0.0",   # 新增：星标精选 A4 PDF / 自包含 HTML 相册生成（v3.11.0）
+    "birddb.py": "2.8.1",          # v3.11.1 补常用排序/星级覆盖复合索引（消除万行级 TEMP B-TREE）
+    "viewer.py": "3.5.1",          # v3.11.1 写锁泄漏/老库/参数校验修复、waitress keep-alive、常驻写连接、批量缩略图与 LRU
+    "starred_album.py": "1.0.1",   # v3.11.1 导出互斥/上限/并发解码/临时HTML清理/在线预览走缓存URL秒开
     "photo_enhance.py": "1.1.1",   # showcase 链接/prefix、只读成片查询等审计修复（v3.10.0）
     "final_score.py": "1.1.0",     # 失格清理 + 与 pipeline 资格一致（v3.10.0）
     "onnx_models.py": "1.0.1",     # 多类 NMS 对齐（v3.10.0）

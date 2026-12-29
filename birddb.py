@@ -366,6 +366,7 @@ def connect(db):
                     added.append(c)
             if added:
                 con.commit()
+                cols.update(added)
                 print("[schema] 补列: %s" % ", ".join(added))
             # v12：综合分 v2 排序索引；v13：主列表过滤+排序复合索引
             # （online,status 定位 + score_final DESC 顺序取前 N，不再对 9106 行临时排序：
@@ -373,6 +374,21 @@ def connect(db):
             con.execute("CREATE INDEX IF NOT EXISTS idx_photos_score_final ON photos(score_final)")
             con.execute("CREATE INDEX IF NOT EXISTS idx_photos_online_status_final "
                         "ON photos(online,status,score_final DESC,score DESC,id)")
+            # v3.11.1：其余常用排序/星级筛选覆盖索引（消除 1.2 万行 TEMP B-TREE：
+            # time/box/group SQL 实测 160–200ms → 0.03ms；星级 200–550ms → <0.5ms）
+            con.execute("CREATE INDEX IF NOT EXISTS idx_photos_sort_time "
+                        "ON photos(online,status,shot_at DESC,id DESC)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_photos_sort_box "
+                        "ON photos(online,status,box_long DESC,id)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_photos_sort_score "
+                        "ON photos(online,status,score DESC,id)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_photos_sort_group "
+                        "ON photos(online,status,group_id,score_final DESC,score DESC,id)")
+            if "stars" in cols:
+                con.execute("CREATE INDEX IF NOT EXISTS idx_photos_stars_order "
+                            "ON photos(online,status,stars DESC,score_final DESC,id)")
+            # 旧版曾试建的小部分索引清理（统一用上面覆盖复合索引 + likelihood 提示）
+            con.execute("DROP INDEX IF EXISTS ix_photos_stars_pos")
         # 外部工具测量表（老库也能自动建）
         con.executescript("""
         CREATE TABLE IF NOT EXISTS tool_runs (

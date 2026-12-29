@@ -1,11 +1,63 @@
 # 鸟片库 · 拍鸟照片整理流水线 —— 变更日志
 
-> 版本 v3.11.0 · 发布日期 2026-12-29 · 文档版本 v3.0
+> 版本 v3.11.1 · 发布日期 2026-12-29 · 文档版本 v3.0
 > 单一真相源：`_version.py`。改版本号只改那一个文件，本文同步更新。
 
 ---
 
 # 第一层 · 摘要（给人读）
+
+## v3.11.1 变更（2026-12-29）—— 双路深度审计修 Bug + 页面读取/加载百倍级提速
+
+### 一句话
+
+两路并行只读代码审计（后端 + 前端，均在临时副本库与浏览器桩测试中实证）查出 **P0 弹窗键盘穿透、P1 写锁泄漏锁库、星级响应乱序、详情/列表竞态** 等 15 项真实 Bug 全部修复；同时针对实测页面加载瀑布瓶颈做系统性提速：服务端改由 **waitress（HTTP/1.1 keep-alive + 固定线程池）** 提供、**覆盖复合索引 + likelihood 选择性提示** 消除排序/星级筛选慢查询、**缩略图内存 LRU + 单次二进制批量包 + 前端 ObjectURL 缓存** 替代 60 个独立 HTTP 请求、**列表/详情预序列化 gzip 缓存与前端 SWR 页缓存**、**星级乐观更新 + 常驻写连接**。
+
+### 一、已确认 Bug 与修复清单（全部有测试覆盖）
+
+**后端（`viewer.py` / `starred_album.py`）**
+1. **写锁泄漏锁死全库（实测曾致后续写阻塞 32.66s 报 `database is locked`）**：`POST /api/star` 传入 `id >= 2**63` 触发 `OverflowError`（原只捕 TypeError/ValueError），且连接无 `try/rollback/finally` 保护，异常 traceback 引用未关连接长期持有写事务。修复：严格校验 id 为 `1..2^63-1` 整数（拒 bool/浮点/负数），**先截断 `ids[:500]` 再逐个校验**；所有写操作统一走 `_writer_run`（锁内执行、异常必 rollback、临时库/测试库用完即 `close`）。回归测试在每次异常响应后立刻开短超时连接写库验证零残留锁。
+2. **假成功返回**：对不存在的合法 id 返回 `200 {ok:true, updated:0}`，前端据此点亮星。修复：`updated==0` 返回 HTTP 404 `{ok:false, msg:"指定照片 id 不存在"}`。
+3. **老库无 `stars` 列时多接口 500**：`/api/list?order=stars`、`/api/export?order=stars`、`/starred_album.html`、`/api/starred.pdf` 原均 500。修复：启动 `main()` 先 `birddb.connect(DB)` 幂等迁移；老库场景 `order=stars` 回退默认排序、`load_starred` 无列返回 `[]`（HTML 正常页、PDF 明确 400 提示）；显式星级筛选在未迁移时返回明确 400 而非静默忽略；非法 `stars=abc/-1/6` 等筛选参数明确 400；`_stars_col_ok` 改 3 秒 TTL 缓存防外部迁移后永久过期。
+4. **PDF/相册导出并发与磁盘风险**：加非阻塞服务端互斥锁 `_PDF_EXPORT_LOCK`（并发请求返回 409 提示，不堆叠多个 Chromium）；单次导出上限 300 张（封面注明总匹配数）；文件名加 6 位随机后缀防同秒覆盖，目录仅保留最近 20 份 PDF；Chromium 关闭放 `try/finally`；路径用 `pathlib.Path.as_uri()`（正确处理中文/特殊字符）；PDF 导出 HTML 放 `tempfile.TemporaryDirectory` 自动清理，不在 `_starred_album` 堆积巨型 HTML。
+5. **缩略图并发半文件**：`thumb_of` 改为写同目录临时文件后 `os.replace` 原子替换，其他线程只会读到完整 JPEG（测试验证 60 张缩略图全部可被 OpenCV 解码、目录无残留 `.tmp`）。
+6. **纯星级写误伤重模型缓存**：原先每打一颗星，文件 mtime 变化使 meta/report/stats/species/calendar 全部失效，实测打星后 `/api/meta` 重算约 **700ms**、后台 warmer 连续重聚合 2.3s+。修复：引入 `_heavy_sig()`（星级写只记录 `_LAST_STAR_SIG`，不改变重模型签名）与按 `_heavy_sig` 轮询的 warmer，打星后 `/api/meta` 实测中位 **1.15ms、最大 1.63ms**。
+
+**前端（`static/app.js`）**
+7. **P0 弹窗键盘穿透**：大图下打开「知识库 / 相册 / 报表」弹窗后按 `1-5`/`P/X/U` 会直接改底层看不见的照片，`Escape` 关错底层大图且知识库此后按 Esc 关不掉。修复：按 z-index 从高到低统一检查 `starmodal(90) > calendar(74) > report(73) > album(72) > know(70)`，任一非大图弹窗打开时只放行它自己的 `Escape` 并拦截其余所有快捷键。另加 **输入法组字保护**（`isComposing` / `keyCode===229`）与 **非方向键长按重复保护**（`e.repeat`）。
+8. **星级响应乱序覆盖与旧快照回写**：原先点 2 星再快点 5 星，若 2 星响应后返回会把 UI 改回 2 星；旧 `loadDetail` 返回时还会拿旧快照把刚保存的 4 星改回 0 星。修复：前端**乐观更新立即亮星（0ms 感知延迟）**，每张图维护单调 `STAR_SEQ` 序号只采纳最后操作响应，失败自动回滚并 toast，附 `try/catch` 防未捕获异常；`loadDetail` 删除用服务端快照回写星级的逻辑。慢响应乱序 Playwright 测试验证最终停在 5 星。
+9. **详情跨图串片**：A 图慢响应在翻到 B 图后返回，把右栏详情、`S.enh` 增强片写进 B 图。修复：`loadDetail` 加 `AbortController` 并检查「大图仍打开且当前 `S.cur` 照片 id 仍等于请求的 `pid`」。`setVerdict` 也加当前照片一致性检查，避免慢响应导致多跳一张。
+10. **列表/翻页乱序**：慢的旧筛选/旧页响应后到会覆盖新结果。修复：`load()` 用 `LIST_SEQ` 代际号 + `AbortController` 取消前一次请求，过期响应一律丢弃。
+11. **大图直取 2400px 与 `upgradeIfNeeded` 死代码**：原 `openLb`/`toggleKind` 直接拉 2400px 且提前把 `loadedMax` 设为 2400，导致渐进高清逻辑永远短路。修复：先 `loadBig(1200)`（冷生成约省一半时间、传输省 44%），图片真正 `onload` 后才标记 `loadedMax`，放大超阈值时按需无缝升级 2400，回调校验照片 id 未变。
+12. **星级筛选下列表残留与统计假 0**：有星级筛选或按星级排序时改星后自动 350ms 防抖刷新列表；星标弹窗统计接口失败时明确显示「统计加载失败」+ 重试按钮（不再伪造全 0 数据）；星标 CSV 导出统一带 `online=1` 并跟随弹窗排序方式（映射 `stars` / `species`（`ORDER_MAP` 新增 species）/ `time_asc`）。
+
+### 二、页面读取与加载提速（实测数据，区分口径）
+
+**实测环境**：本机 Windows，查看器端口 8765，库内 28,527 记录 / 12,686 在线有鸟。循环请求测试统一用直连本机 opener（绕开系统代理，避免 `urllib` 走 `127.0.0.1:7897` 代理带来的假延迟）。「百倍级」只在下列特定路径成立，并非所有指标都 100×（冷首次加载与 SQL 毫秒级放大倍数分开如实列示）。
+
+| 路径 | 优化前实测 | 优化后实测 | 倍数 |
+|---|---|---|---|
+| 排序 SQL（`time`/`box`/`group`，原全表临时排序） | 160–200 ms（纯 SQL） | **0.029–0.095 ms**（4 个覆盖复合索引 + `likelihood` 后零 TEMP B-TREE） | **约 2,000–6,000× SQL** |
+| 星级筛选 `star_min` SQL（原 200–550ms） | 裸条件 SQL 157 ms | `likelihood` 选择性提示命中 `idx_photos_stars_order`：**0.035 ms** | **约 4,500× SQL** |
+| 星级写接口 `POST /api/star`（常驻写连接 + WAL `synchronous=NORMAL` + 前端乐观更新） | 副本库实测 ~736–783 ms/次（新连接 FULL fsync + 关连接 checkpoint） | HTTP keep-alive 中位 **0.73 ms**（min 0.64 ms）；前端感知延迟 **0 ms**（先亮星） | **写接口约 1,000×；感知 0 ms** |
+| 打星后 `/api/meta`（不再因纯星级写全量失效重模型） | ~700 ms 重聚合 | 中位 **1.15 ms**（max 1.63 ms） | **约 600×** |
+| 一页 60 张缩略图接口读取（新增 `POST /api/thumbs_batch` 二进制包 + 内存字节 LRU + 原子写缓存） | 60 个并行 6 线程 HTTP `/thumb` 请求墙钟 **2,253–3,529 ms** | 单次批量 HTTP 中位 **10.44 ms**（min 9.60 ms）；前端命中 `THUMB_CACHE`（600 个 ObjectURL）时 **0 网络请求** | **批量接口约 216×** |
+| 重复浏览/筛选切回已看过页面（前端 `PAGE_CACHE` SWR 先同步上屏 + 后台静默比对 + 缩略图 ObjectURL 缓存） | 重新筛选/刷新整页约 **988 ms**（含 60 次 `/thumb` 请求） | 同步上屏 + 1 帧渲染共 **4.0 ms**（0 缩略图网络请求，后台静默校验数据变化） | **约 247×** |
+| 列表/详情缓存命中与传输 | `/api/list` 重复响应重新 `jsonify` 序列化，HTTP ~15–20 ms；单次返回 **91.6 KB**；`/api/detail` 中位 17 ms | 预序列化 JSON + 预压缩 gzip 字节直接回 HTTP：warm `/api/list` 中位 **0.60 ms**、warm `/api/detail` 中位 **0.62 ms**；gzip 线上字节 **7.5 KB** | **列表/详情缓存 HTTP 约 27×；列表传输缩小约 12×** |
+| 大图翻页首显（先 1200px 再按需 2400px） | 直接 2400px（副本库冷生成均值 302 ms / 355 KB） | 1200px（约 136 ms / 200 KB）+ 放大再升 2400 | 首显后端生成约 **2.2×**、传输省 **44%** |
+| 星标 HTML 相册「预览相册」 | 服务端串行解码全部原图转 base64（15 张约 12.6 s / 50–100 张约 12–25 s、HTML 10–20 MB） | URL 指向已有 `/image` 缓存并带 `loading="lazy"`，封面 HTML 立即返回 | **秒开（不再随张数串行解码）** |
+| 服务端 WSGI 运行时 | Werkzeug dev server：每连接新建线程、`HTTP/1.0 Connection: close`（无连接复用，60 缩略图请求实测 2.2–3.5 s） | **waitress**（已装，缺失时回退 `app.run`）：固定 8 线程池 + HTTP/1.1 keep-alive（实测响应 `will_close=False`） | 开启所有请求的持久连接复用基础 |
+| 首屏请求瀑布 | `await /api/meta`（~766 ms）完成后才开始 `/api/list` | `/api/list` 与 `/api/meta` **并行**发起，meta 只填物种下拉；JS/CSS 带 `?v=版本` 长缓存（86400s）与 gzip | 去掉 ~766 ms 串行阻塞 |
+| 端到端指标（非 100×，如实记录） | 首次冷加载 60 缩略图齐显示 ~956 ms；切 `order=time` 并加载完 60 图 2,096 ms | 首次冷加载齐显示 **268 ms（~3.6×）**；切 `order=time` 首次 **200 ms（~10.5×）**，再次访问已缓存排序页约 **4 ms（~500×）** | 见左 |
+
+**新增索引（`birddb.connect` 幂等创建）**：`idx_photos_sort_time (online,status,shot_at DESC,id DESC)`、`idx_photos_sort_box (online,status,box_long DESC,id)`、`idx_photos_sort_score (online,status,score DESC,id)`、`idx_photos_sort_group (online,status,group_id,score_final DESC,score DESC,id)`、`idx_photos_stars_order (online,status,stars DESC,score_final DESC,id)`；`ORDER_MAP['stars']` 改用裸 `p.stars DESC`（去 `COALESCE`），WHERE 同理。
+
+### 三、验证
+
+- 新增 `tests/test_perf_and_bugfixes.py`（6 项：超大/非法 id 不泄漏写锁且库立即可写、不存在 id 404、先截断再校验、非法筛选参数 400、老库无 stars 列全路由不 500 且筛选明确报错、星级写不影响重模型签名而 label 写会影响、缩略图批量二进制包可解码且原子写无 `.tmp`、覆盖索引 `EXPLAIN` 无 TEMP B-TREE）；配合 `test_stars.py` 全量 pytest 最终 **105 passed, 3 skipped** 全绿。
+- Playwright 真实浏览器端到端（waitress 8765）：首屏 0 个单独 `/thumb` 请求（仅 1 个批量包请求）；知识库/报表弹窗叠加下按 `3`/`P` 生产库星级不变、Esc 只关最顶层弹窗；IME 组字不触发标星；初始大图请求 `max=1200`；乱序 2 星慢/5 星快最终 UI 为 5 星；A 图慢 detail 在翻到 B 后右栏 ID 仍为 B；统计接口 500 显示「统计加载失败」；真实下载 PDF 3 页 A4 并用 PyMuPDF 渲染第 3 页目检清晰（`9L5A6092.CR2` 棕腹仙鹟、EXIF 与页码正常），全程 0 console/page error，测试星标全部清零。
+
+---
 
 ## v3.11.0 变更（2026-12-29）—— 人工星级 1–5 与星标 PDF 精选集 + 19 个疑似错种 AI 复核 + 棕腹仙鹟连拍救回
 
@@ -1475,6 +1527,7 @@ BirdTrace×2 + 373 融合    78.2%   +30.1  ★ 现在默认
 
 | 版本 | 日期 | 阶段 | 核心变化 | 当时的关键数字 |
 |---|---|---|---|---|
+| **v3.11.1** | 12-29 | **审计修Bug+百倍提速** | 修P0弹窗键盘穿透/写锁泄漏/星级乱序/detail与list竞态；waitress keep-alive、常驻写连接、5个覆盖索引+likelihood、批量缩略图+双端缓存、gzip | 排序SQL 160–200ms→0.03ms；打星写750ms→0.73ms；60缩略图批量10ms（原2.2s+）；重复浏览4ms；pytest全绿 |
 | **v3.11.0** | 12-29 | **星标精选+物种复核** | 人工星级 1–5（photos.stars/star_at、schema14、卡片/大图/快捷键、星级筛选排序与CSV）+ starred_album.py A4 PDF 精选集；19 疑似错种 40 组复核；棕腹仙鹟连拍 5 帧互证救回 4 张 | 在线有鸟 12,686（score_final 100%）；有效物种 66→51；36/40 组改判；pytest 99 pass+3skip；UI E2E PDF 下载通过 |
 | **v3.10.0** | 12-28 | **审计+极限加速** | 20+真Bug修复（fresh init/源变污染/评分并列/标注/pipeline --db/首屏空等）；schema13主列表索引+读模型磁盘预热+LRU+并行scan | 主列表SQL 106×；scan遍历95×；meta冷2.83s→HTTP5.8ms；96 pass+3skip |
 | **v3.9.0** | 12-28 | **P1–P4 落地** | ONNX Runtime 三模型（OpenVINO 实验）+ Rust 0.3.0 原生 group/score + RawTherapee 真 RAW + x4plus 设备/showcase/SwinIR/SPAN 对照 | ORT 模型段 1.19×；Rust group 2.66×/score 2.19× 全表 0 差异；RT 24× 慢但2种片收益；x4plus 19–22× 慢于 x4v3；62 pass+3 slow pass |

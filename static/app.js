@@ -78,10 +78,96 @@ function fillSpecies(){
 }
 
 /* ---------------- 列表 ---------------- */
+let LIST_SEQ = 0, LIST_AC = null, THUMB_AC = null, DETAIL_AC = null;
+const THUMB_CACHE = new Map();   // photo id -> objectURL（LRU 600 张，重复翻页/筛选 0 网络请求）
+
+const PH_PLACEHOLDER = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='3'%3E%3Crect width='100%25' height='100%25' fill='%2322262c'/%3E%3C/svg%3E";
+
+function thumbCacheGet(pid){
+  const u = THUMB_CACHE.get(pid);
+  if(u){ THUMB_CACHE.delete(pid); THUMB_CACHE.set(pid, u); }
+  return u || null;
+}
+function thumbCacheSet(pid, url){
+  if(THUMB_CACHE.has(pid)) return THUMB_CACHE.get(pid);
+  THUMB_CACHE.set(pid, url);
+  while(THUMB_CACHE.size > 600){
+    const k = THUMB_CACHE.keys().next().value;
+    const u = THUMB_CACHE.get(k); THUMB_CACHE.delete(k);
+    try{ URL.revokeObjectURL(u); }catch(e){}
+  }
+  return url;
+}
+
+async function loadThumbsForGrid(){
+  if(THUMB_AC){ THUMB_AC.abort(); THUMB_AC = null; }
+  const ac = new AbortController(); THUMB_AC = ac;
+  const need = [];
+  S.items.forEach(x=>{ if(x.online && !thumbCacheGet(x.id) && need.indexOf(x.id)<0) need.push(x.id); });
+  if(!need.length) return;   // 全部命中前端缓存：零请求
+  try{
+    const r = await fetch('/api/thumbs_batch', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify({ids:need}), signal:ac.signal});
+    if(!r.ok) throw new Error('batch http '+r.status);
+    const buf = await r.arrayBuffer();
+    if(ac.signal.aborted || ac !== THUMB_AC) return;
+    const dv = new DataView(buf);
+    const n = dv.getUint32(0, true);
+    let off = 4;
+    for(let i=0; i<n; i++){
+      const pid = dv.getUint32(off, true), len = dv.getUint32(off+4, true);
+      off += 8;
+      if(len > 0){
+        const u = thumbCacheSet(pid, URL.createObjectURL(new Blob([buf.slice(off, off+len)], {type:'image/jpeg'})));
+        document.querySelectorAll('img.ph[data-pid="'+pid+'"]').forEach(el=>{ el.src = u; });
+      }
+      off += len;
+    }
+  }catch(e){
+    if(e && e.name === 'AbortError') return;
+    // 批量接口异常时退回逐张接口，保证有图可看
+    need.forEach(pid=>{
+      document.querySelectorAll('img.ph[data-pid="'+pid+'"]').forEach(el=>{ el.src = '/thumb/'+pid; });
+    });
+  }
+}
+
+const PAGE_CACHE = new Map();   // query key -> 最近 20 页数据（SWR：先同步秒显缓存，后台静默比对）
+
+function listFingerprint(d){
+  return (d.total || 0) + '|' + (d.items || []).map(x =>
+    x.id + ':' + (x.stars || 0) + ':' + (x.verdict || '') + ':' + (x.sp_show || '') + ':' +
+    (x.score_final != null ? x.score_final : '') + ':' + (x.name || '')).join(',');
+}
+
 async function load(){
   const p = params();
-  const r = await fetch('/api/list?' + p.toString());
-  const d = await r.json();
+  const qkey = p.toString();
+  const cached = PAGE_CACHE.get(qkey);
+  if(cached){
+    renderListData(cached);   // 立即同步上屏（配合前端缩略图缓存，零网络、零闪烁）
+  }
+  const my = ++LIST_SEQ;
+  if(LIST_AC) LIST_AC.abort();
+  LIST_AC = new AbortController();
+  let d;
+  try{
+    const r = await fetch('/api/list?' + qkey, {signal: LIST_AC.signal});
+    d = await r.json();
+    if(my !== LIST_SEQ) return;   // 已有更新的筛选/翻页请求，丢弃过期响应
+  }catch(e){
+    if(e && e.name === 'AbortError') return;
+    if(!cached) toast('列表加载失败，请重试');
+    return;
+  }
+  PAGE_CACHE.set(qkey, d);
+  while(PAGE_CACHE.size > 20){ PAGE_CACHE.delete(PAGE_CACHE.keys().next().value); }
+  // 缓存页已上屏且数据未变时不重复重绘；首次加载或数据有更新时才渲染
+  if(cached && listFingerprint(cached) === listFingerprint(d)) return;
+  renderListData(d);
+}
+
+function renderListData(d){
   S.items = d.items || []; S.total = d.total || 0;
   const pages = Math.max(1, Math.ceil(S.total / S.size));
   if(S.page > pages && pages >= 1){ S.page = pages; return load(); }
@@ -90,6 +176,7 @@ async function load(){
 
   const g = $('grid');
   if(!S.items.length){
+    if(THUMB_AC){ THUMB_AC.abort(); THUMB_AC = null; }
     g.innerHTML = '<div class="empty">没有匹配的照片<br><br>试试放宽日期或分数条件</div>';
     renderPager(pages); return;
   }
@@ -110,8 +197,9 @@ async function load(){
     const mb = badges.length ? '<div class="mbadge">'+badges.join('')+'</div>' : '';
     const sp = x.sp_show ? esc(x.sp_show) + (x.sp_p_show!=null ? ' <span style="color:var(--sp)">'+Math.round(x.sp_p_show*100)+'%</span>' : '')
                          : '<span style="color:var(--fg4)">未识别</span>';
+    const turl = thumbCacheGet(x.id);
     const ph = x.online
-      ? '<img class="ph" loading="lazy" src="/thumb/'+x.id+'">'
+      ? '<img class="ph" data-pid="'+x.id+'" src="'+(turl || PH_PLACEHOLDER)+'">'
       : '<div class="ph miss">源文件已失效</div>';
     const starTag = (x.stars||0) > 0 ? '<div class="star-badge">★'+x.stars+'</div>' : '';
     const when = (x.shot_at||'').replace(/^(\d{4}):(\d\d):(\d\d)\s*/,'$1-$2-$3 ');
@@ -126,6 +214,7 @@ async function load(){
       (mb || '')+'</div></div>';
   }).join('');
   renderPager(pages);
+  loadThumbsForGrid();
 }
 
 function starsRowHtml(x, i){
@@ -166,26 +255,52 @@ function syncItemStars(pid, st){
   if(S.cur >= 0 && S.items[S.cur] && S.items[S.cur].id === pid) renderLbStars();
 }
 
-async function postStar(pid, st){
-  const r = await fetch('/api/star', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({id:pid, stars:st})});
-  const d = await r.json();
-  if(!r.ok || !d.ok){ toast(d.msg || '星级保存失败'); return false; }
-  syncItemStars(pid, st);
-  return true;
+const STAR_SEQ = {};   // 每张照片单调递增操作序号：只接受最后一次操作的响应
+
+async function postStar(pid, st, prev, seq){
+  try{
+    const r = await fetch('/api/star', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({id:pid, stars:st})});
+    const d = await r.json();
+    if(seq !== STAR_SEQ[pid]) return false;   // 用户已点了新的星级，丢弃乱序旧响应
+    PAGE_CACHE.clear();
+    if(!r.ok || !d.ok){
+      syncItemStars(pid, prev);
+      toast('星级保存失败，已恢复原星级' + (d.msg ? ('：' + d.msg) : ''));
+      return false;
+    }
+    // 有星级筛选或按星级排序时，防抖刷新一次列表让结果实时准确
+    if(val('f_stars') || val('f_order')==='stars'){
+      clearTimeout(S.starRefT);
+      S.starRefT = setTimeout(()=>load(), 350);
+    }
+    return true;
+  }catch(e){
+    if(seq === STAR_SEQ[pid]){
+      syncItemStars(pid, prev);
+      toast('网络异常，星级未保存，已恢复显示');
+    }
+    return false;
+  }
 }
 
 async function setStar(st){
   if(S.cur < 0 || !S.items[S.cur]) return;
-  const ok = await postStar(S.items[S.cur].id, st);
-  if(ok) toast(st > 0 ? ('已标 ' + st + ' 星' + (st>=4 ? '，入选星标精选' : '')) : '已清除星级');
+  const x = S.items[S.cur];
+  const prev = x.stars || 0;
+  const seq = (STAR_SEQ[x.id] || 0) + 1; STAR_SEQ[x.id] = seq;
+  syncItemStars(x.id, st);   // 乐观立即更新 UI（0ms 感知延迟）
+  toast(st > 0 ? ('已标 ' + st + ' 星') : '已清除星级');
+  await postStar(x.id, st, prev, seq);
 }
 
 async function setCardStar(i, st){
   const x = S.items[i]; if(!x) return;
-  const ok = await postStar(x.id, st);
-  if(ok) toast((st > 0 ? ('#'+x.id+' 已标 '+st+' 星') : ('#'+x.id+' 已清除星级')) +
-               (val('f_stars') ? '（当前有星级筛选，可重新选择筛选条件刷新列表）' : ''));
+  const prev = x.stars || 0;
+  const seq = (STAR_SEQ[x.id] || 0) + 1; STAR_SEQ[x.id] = seq;
+  syncItemStars(x.id, st);
+  toast(st > 0 ? ('#'+x.id+' 已标 '+st+' 星') : ('#'+x.id+' 已清除星级'));
+  await postStar(x.id, st, prev, seq);
 }
 
 function renderPager(pages){
@@ -230,13 +345,15 @@ function fitImage(){
 
 function loadBig(maxpx){
   const im = $('lbImg');
+  const pidAt = S.cur >= 0 && S.items[S.cur] ? S.items[S.cur].id : null;
   im.onload = () => {
+    if(S.cur < 0 || !S.items[S.cur] || S.items[S.cur].id !== pidAt) return;
     im.style.width = im.naturalWidth + 'px';
     im.style.height = im.naturalHeight + 'px';
+    S.loadedMax = maxpx || 0;   // 图片真正加载完成后再标记分辨率，避免 upgradeIfNeeded 成死代码
     fitImage();
   };
-  im.onerror = () => { toast('图片加载失败（源文件可能已被移动）'); };
-  S.loadedMax = maxpx || 0;
+  im.onerror = () => { if(S.items[S.cur] && S.items[S.cur].id === pidAt) toast('图片加载失败（源文件可能已被移动）'); };
   im.src = imgUrl(maxpx);
 }
 
@@ -247,20 +364,25 @@ function upgradeIfNeeded(){
   const im = $('lbImg');
   if(!im.naturalWidth) return;
   if(S.scale * Math.max(im.naturalWidth, im.naturalHeight) < 1500) return;
+  const pidAt = S.items[S.cur] && S.items[S.cur].id;
+  if(!pidAt) return;
   S.loading = true;
   const url = imgUrl(2400);
   const pre = new Image();
   pre.onload = () => {
     S.loading = false;
+    // 期间用户已翻图/关闭/看增强片时，不得把旧图覆盖到新图上
+    if(S.cur < 0 || !S.items[S.cur] || S.items[S.cur].id !== pidAt || S.showingEnhanced) return;
     const ks = S.scale, kx = S.tx, ky = S.ty;
-    im.src = url;
     im.onload = () => {
+      if(S.cur < 0 || !S.items[S.cur] || S.items[S.cur].id !== pidAt) return;
       im.style.width = im.naturalWidth + 'px';
       im.style.height = im.naturalHeight + 'px';
       S.scale = ks; S.tx = kx; S.ty = ky;
+      S.loadedMax = 2400;
       applyTransform();
     };
-    S.loadedMax = 2400;
+    im.src = url;
   };
   pre.onerror = () => { S.loading = false; };
   pre.src = url;
@@ -271,6 +393,7 @@ async function openLb(i){
   if(document.activeElement && document.activeElement.blur) document.activeElement.blur();
   S.cur = i;
   const x = S.items[i];
+  if(!x) return;
   $('lb').classList.add('show');
   document.querySelectorAll('.card.sel').forEach(e=>e.classList.remove('sel'));
   const card = document.querySelector('.card[data-i="'+i+'"]');
@@ -287,19 +410,22 @@ async function openLb(i){
   S.enhList = []; S.enh = null; S.showingEnhanced = false;
   renderEnhancements({enhancements:[]});
   renderLbStars();
-  loadBig(2400);
+  loadBig(1200);   // 先 1200px 快速上屏（省 44% 传输与一半解码时间），放大再按需换 2400
   await loadDetail(x.id);
 }
 
 async function loadDetail(pid){
+  if(DETAIL_AC) DETAIL_AC.abort();
+  const ac = new AbortController(); DETAIL_AC = ac;
   let d;
-  try { d = await (await fetch('/api/detail/'+pid)).json(); }
-  catch(e){ return; }
-  if(!d.ok){ $('lb_species').innerHTML='<h3>详情</h3><div style="color:var(--bad)">'+esc(d.msg||'读取失败')+'</div>'; return; }
-  if(S.cur >= 0 && S.items[S.cur] && S.items[S.cur].id === pid){
-    const srvStars = (d.photo && d.photo.stars) || 0;
-    if((S.items[S.cur].stars || 0) !== srvStars) syncItemStars(pid, srvStars);
+  try {
+    d = await (await fetch('/api/detail/'+pid, {signal: ac.signal})).json();
   }
+  catch(e){ return; }
+  // 只渲染仍然停在当前这张照片、且大图仍打开的结果；不再拿旧快照回写覆盖本地新星级
+  if(ac.signal.aborted) return;
+  if(!$('lb').classList.contains('show') || S.cur < 0 || !S.items[S.cur] || S.items[S.cur].id !== pid) return;
+  if(!d.ok){ $('lb_species').innerHTML='<h3>详情</h3><div style="color:var(--bad)">'+esc(d.msg||'读取失败')+'</div>'; return; }
   S.enhList = d.enhancements || [];
   S.enh = S.enhList.length ? S.enhList[0] : null;
   S.showingEnhanced = false;
@@ -626,7 +752,7 @@ async function enhanceCurrent(){
   }
 }
 
-function closeLb(){ $('lb').classList.remove('show'); S.cur=-1; }
+function closeLb(){ if(DETAIL_AC){ DETAIL_AC.abort(); DETAIL_AC = null; } $('lb').classList.remove('show'); S.cur=-1; }
 function step(d){
   const n = S.cur + d;
   if(n < 0 || n >= S.items.length){ toast(d>0?'已是本页最后一张':'已是本页第一张'); return; }
@@ -639,7 +765,7 @@ function toggleKind(){
   S.showingEnhanced = false;
   S.scale = 1; S.tx = 0; S.ty = 0; S.loadedMax = 0;
   updateEnhButtons();
-  loadBig(2400);
+  loadBig(1200);
 }
 function zoom(dir){
   if(S.cur<0) return;
@@ -659,16 +785,23 @@ function zoom(dir){
 async function setVerdict(v){
   if(S.cur<0) return;
   const x = S.items[S.cur];
+  const pidAt = x.id;
   // 保留人工已改物种；清除时明确发送空物种让后端 DELETE，不能拿模型猜测冒充人工标注。
   const sp = v ? (x.label_species || x.species_final || x.species_ai || '') : '';
   const body = {id:x.id, verdict:v, species:sp};
-  const r = await fetch('/api/label', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify(body)});
+  let r;
+  try{
+    r = await fetch('/api/label', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)});
+  }catch(e){ toast('保存失败（网络异常）'); return; }
   if(!r.ok){ toast('保存失败'); return; }
+  PAGE_CACHE.clear();
   x.verdict = v || null;
   x.label_species = sp || null;
   if(x.label_species) x.sp_show = x.label_species;
   toast(v==='pick'?'已标记入选':v==='reject'?'已标记剔除':v==='unsure'?'已标记存疑':'已清除标注');
+  // 仅当用户仍在原照片大图时才自动前进，避免慢响应导致连跳两张或重开已关闭大图
+  if(!$('lb').classList.contains('show') || S.cur < 0 || !S.items[S.cur] || S.items[S.cur].id !== pidAt) return;
   if(v && S.cur < S.items.length-1) step(1); else closeLb();
 }
 
@@ -708,16 +841,21 @@ stage.addEventListener('dblclick', e=>{
 });
 
 document.addEventListener('keydown', e=>{
+  // 输入法组字期间（拼音选字 1-5 / p / x）不触发任何快捷键
+  if(e.isComposing || e.keyCode === 229) return;
   const tag = (e.target.tagName||'').toLowerCase();
+  // 弹窗分层隔离：任何非大图弹窗打开时，Escape 只关最顶层弹窗，其它按键绝不穿透到下层大图或列表
+  const MODAL_STACK = ['starmodal', 'calendar', 'report', 'album', 'know'];
+  for(const mid of MODAL_STACK){
+    const el = $(mid);
+    if(el && el.classList.contains('show')){
+      if(e.key === 'Escape'){ el.classList.remove('show'); e.preventDefault(); }
+      return;
+    }
+  }
   if(tag==='input' || tag==='select' || tag==='textarea') return;
-  if($('calendar').classList.contains('show')){
-    if(e.key==='Escape'){ $('calendar').classList.remove('show'); e.preventDefault(); }
-    return;
-  }
-  if($('starmodal') && $('starmodal').classList.contains('show')){
-    if(e.key==='Escape'){ $('starmodal').classList.remove('show'); e.preventDefault(); }
-    return;
-  }
+  // 长按自动重复只对左右方向键放行，防止连按 P/数字键瞬间改多张照片
+  if(e.repeat && e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
   if(!$('lb').classList.contains('show')){
     if(e.key==='ArrowRight'){ e.preventDefault(); goPage(S.page+1); }
     if(e.key==='ArrowLeft'){ e.preventDefault(); goPage(S.page-1); }
@@ -861,34 +999,49 @@ function smParams(){
   return p;
 }
 
+async function loadStarStatsInto(){
+  const area = $('sm_stats_area');
+  if(!area) return;
+  area.innerHTML = '<div style="color:var(--fg3);font-size:12px;padding:6px 0">加载统计…</div>';
+  try{
+    const r = await fetch('/api/star_stats');
+    const st = await r.json();
+    if(!r.ok || !st.ok) throw new Error(st.msg || ('HTTP '+r.status));
+    const c = st.counts || {};
+    let dist = '<div class="sm-dist">';
+    for(let n=5; n>=1; n--){
+      dist += '<div class="sm-dc"><div class="n">'+(c[n]||0)+'</div><div class="k">'+'★'.repeat(n)+'</div></div>';
+    }
+    dist += '</div>';
+    area.innerHTML =
+      '<div style="font-size:12px;color:var(--fg2)">在线照片已标星 <b style="color:#e6a100">'+((st.total_starred||0))+'</b> 张（快捷键：大图下按 1-5 打星、0 清除；缩略图卡片可直接点星星）</div>' + dist;
+  }catch(e){
+    area.innerHTML = '<div style="color:var(--bad);font-size:12px;padding:8px 0">统计加载失败（'+
+      esc(e.message || '网络异常')+'），不会按 0 张误报。 <button id="sm_retry_stats">重试</button></div>';
+    const rb = $('sm_retry_stats'); if(rb) rb.onclick = loadStarStatsInto;
+  }
+}
+
 async function openStarModal(){
   $('starmodal').classList.add('show');
-  let st = {counts:{1:0,2:0,3:0,4:0,5:0}, total_starred:0};
-  try { st = await (await fetch('/api/star_stats')).json(); } catch(e){}
-  const c = st.counts || {};
-  let dist = '<div class="sm-dist">';
-  for(let n=5; n>=1; n--){
-    dist += '<div class="sm-dc"><div class="n">'+(c[n]||0)+'</div><div class="k">'+'★'.repeat(n)+'</div></div>';
-  }
-  dist += '</div>';
   $('starModalBody').innerHTML =
-    '<div style="font-size:12px;color:var(--fg2)">在线照片已标星 <b style="color:#e6a100">'+((st.total_starred||0))+'</b> 张（快捷键：大图下按 1-5 打星、0 清除；缩略图卡片可直接点星星）</div>'+
-    dist +
+    '<div id="sm_stats_area"></div>'+
     '<div class="sm-form">'+
       '<label>最低星级</label><select id="sm_min"><option value="1">≥1 星（全部星标）</option><option value="2">≥2 星</option><option value="3">≥3 星</option><option value="4">≥4 星</option><option value="5">仅 5 星</option></select>'+
       '<label>排序方式</label><select id="sm_order"><option value="stars">按星级与综合分 ↓</option><option value="species">按物种分组</option><option value="time">按拍摄时间 ↑</option></select>'+
       '<label>PDF 排版</label><select id="sm_per"><option value="2">每页 2 张（A4）</option><option value="1">每页 1 张大幅（A4）</option></select>'+
     '</div>'+
     '<div class="sm-actions">'+
-      '<button class="primary" id="star_pdf_go" title="把所选星级的照片生成为 A4 排版 PDF 精选集">导出 PDF 精选集</button>'+
-      '<button id="star_preview_go" title="在浏览器新标签页预览 HTML 版星标相册">预览相册</button>'+
+      '<button class="primary" id="star_pdf_go" title="把所选星级的照片生成为 A4 排版 PDF 精选集（最多前 300 张）">导出 PDF 精选集</button>'+
+      '<button id="star_preview_go" title="在浏览器新标签页秒开预览 HTML 版星标相册">预览相册</button>'+
     '</div>'+
     '<div class="sm-actions" style="margin-top:8px">'+
       '<button id="star_filter_apply" title="在主列表中只显示所选星级的照片">在主列表筛选</button>'+
-      '<button id="star_csv_go" title="导出所选星级照片的 CSV 清单（含星级列）">导出 CSV 清单</button>'+
+      '<button id="star_csv_go" title="导出所选星级的在线照片 CSV 清单（含星级列）">导出 CSV 清单</button>'+
     '</div>'+
-    '<div class="sm-note">提示：星级存在数据库 photos.stars 字段中（0=未标，1-5=星级），重启查看器不会丢失，也不会改变照片的 AI 评分。导出 CSV 若在「主列表筛选」后点顶部「导出筛选结果」也可。</div>';
+    '<div class="sm-note">提示：星级存在数据库 photos.stars 字段中（0=未标，1-5=星级），重启查看器不会丢失，也不会改变照片的 AI 评分。</div>';
 
+  loadStarStatsInto();
   $('starModal_close').onclick = ()=> $('starmodal').classList.remove('show');
   $('starModal_close').style.display = '';
   $('star_filter_apply').onclick = ()=>{
@@ -899,7 +1052,10 @@ async function openStarModal(){
   };
   $('star_csv_go').onclick = ()=>{
     const p = new URLSearchParams();
-    p.set('star_min', $('sm_min').value || '1'); p.set('order', 'stars');
+    p.set('star_min', $('sm_min').value || '1');
+    p.set('online', '1');   // 与弹窗「在线已标星」口径一致，不混入离线照片
+    const ord = $('sm_order').value || 'stars';
+    p.set('order', ord==='species' ? 'species' : (ord==='time' ? 'time_asc' : 'stars'));
     window.open('/api/export?' + p.toString(), '_blank');
   };
   $('star_preview_go').onclick = ()=>{
@@ -1331,15 +1487,16 @@ $('cal_open').onclick = ()=>{ window.open('/api/calendar.html', '_blank'); };
   document.querySelectorAll('#theme_box button').forEach(b=>{
     b.onclick = () => setTheme(b.dataset.theme);
   });
-  const m = await (await fetch('/api/meta')).json();
-  S.meta = m;
-  $('dbinfo').innerHTML = esc(m.db) + ' · 库内 ' + m.total_all + ' 张 · 有鸟 ' + m.total_bird +
-    ' 张 · ' + m.n_dates + ' 个拍摄日<br>AI 裁决 ' + (m.n_arb_grp||0) + ' 组 / ' + (m.n_arb||0) +
-    ' 张 · 七维 ' + (m.n_extra||0) + ' · 生态美学 ' + (m.n_extra2||0) +
-    (m.aes_avg!=null ? ' (均分'+m.aes_avg+')' : '');
-  fillSpecies();
-  // v3.10.0：不再默认限定“最近两天”。库里最后拍摄日若早于今天，首屏就是 0 张（用户误以为库空）。
-  // 默认展示全部在线有鸟、按后置综合分排序；日期快捷按钮仍可主动筛选最近 N 天。
+  // 首屏不再串行 await meta 后才 load：先发起列表+批量缩略图，meta 并行到达后只填物种下拉与左上角信息
   S.size = 60;
-  load();
+  const listP = load();
+  fetch('/api/meta').then(r=>r.json()).then(m=>{
+    S.meta = m;
+    $('dbinfo').innerHTML = esc(m.db) + ' · 库内 ' + m.total_all + ' 张 · 有鸟 ' + m.total_bird +
+      ' 张 · ' + m.n_dates + ' 个拍摄日<br>AI 裁决 ' + (m.n_arb_grp||0) + ' 组 / ' + (m.n_arb||0) +
+      ' 张 · 七维 ' + (m.n_extra||0) + ' · 生态美学 ' + (m.n_extra2||0) +
+      (m.aes_avg!=null ? ' (均分'+m.aes_avg+')' : '');
+    fillSpecies();
+  }).catch(()=>{});
+  await listP;
 })();

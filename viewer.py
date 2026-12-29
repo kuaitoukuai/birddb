@@ -18,9 +18,13 @@ v2.0 能力：
   3. species_ai / species_l14 / species_alt（三个模型各自的原始结论，永远单独列示，不互相覆盖）
 """
 import os
+import re
 import sys
 import json
 import time
+import uuid
+import gzip
+import struct
 import argparse
 import sqlite3
 import hashlib
@@ -70,7 +74,8 @@ DEFAULT_MODEL = "arb"
 # 0.2–0.5s 重建；磁盘缓存校验签名一致即可直接加载，首请求回到毫秒级。
 # 设置 BIRDDB_VIEWER_DISK_CACHE=0 可禁用（测试/排障用）。
 _READ_CACHE = {}
-_LIST_CACHE = {}          # /api/list 查询结果 LRU（进程内；key=原始 query string）
+_LIST_CACHE = {}          # /api/list 查询结果 LRU（存预序列化 JSON 与 gzip 字节，命中零序列化）
+_DETAIL_CACHE = {}        # /api/detail 序列化结果 LRU（pid+DB签名，重复/回翻查看亚毫秒）
 _LIST_CACHE_MAX = 96
 _CACHE_DIR = os.path.join(HERE, "_cache", "viewer")
 _CACHE_FORMAT = 2
@@ -129,8 +134,56 @@ def _disk_cache_put(key, sig, data):
         pass
 
 
+# 星级只改 photos.stars，不影响 meta/report/stats/species/calendar 等重读模型：
+# 用 _HEAVY_SIG 让星级写入不触发 700ms 级全库重聚合（实测打星不再导致 meta 慢 700ms 和 warmer 连轴转）。
+_HEAVY_SIG = [None]
+_LAST_STAR_SIG = [None]
+_WRITE_SEQ = [0]   # 进程内写序号：混入列表缓存键，避免粗 mtime 文件系统上缓存不失效
+
+
+def _heavy_sig():
+    cur = _cache_sig()
+    if _LAST_STAR_SIG[0] is not None and cur == _LAST_STAR_SIG[0] and _HEAVY_SIG[0] is not None:
+        return _HEAVY_SIG[0]
+    _HEAVY_SIG[0] = cur
+    return cur
+
+
+def _after_db_write(star_only=False):
+    _WRITE_SEQ[0] += 1
+    _LIST_CACHE.clear()
+    if star_only:
+        _LAST_STAR_SIG[0] = _cache_sig()   # 重模型签名不变，星级不重算 meta/report
+    else:
+        _LAST_STAR_SIG[0] = None
+        _DETAIL_CACHE.clear()
+
+
+@app.after_request
+def _http_acceleration(resp):
+    """静态版本化长缓存 + 文本/JSON gzip（图片/PDF 等 direct_passthrough 一律跳过）。"""
+    import gzip as _gzip
+    if request.path.startswith("/static/") and request.args.get("v"):
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+    try:
+        if (resp.status_code == 200 and not resp.direct_passthrough
+                and "gzip" in (request.headers.get("Accept-Encoding") or "").lower()):
+            ct = (resp.content_type or "").lower()
+            if ct.startswith(("application/json", "text/html", "text/css", "application/javascript")):
+                raw = resp.get_data()
+                if len(raw) >= 4096 and not resp.headers.get("Content-Encoding"):
+                    gz = _gzip.compress(raw, compresslevel=4)
+                    resp.set_data(gz)
+                    resp.headers["Content-Encoding"] = "gzip"
+                    resp.headers["Content-Length"] = str(len(gz))
+                    resp.headers["Vary"] = "Accept-Encoding"
+    except Exception:
+        pass
+    return resp
+
+
 def _cached_json(key, builder):
-    sig = _cache_sig()
+    sig = _heavy_sig()
     hit = _READ_CACHE.get(key)
     if hit is not None and hit[0] == sig:
         return hit[1]
@@ -195,11 +248,11 @@ def _start_cache_warmer(interval=2.0):
         last = None
         while not _WARM_STOP.is_set():
             try:
-                cur = _cache_sig()
+                # 用重模型签名（忽略纯星级写入）而不是裸文件 mtime：打星不再唤醒全量缓存重算
+                cur = _heavy_sig()
                 if cur != last:
-                    # 只有全部成功才前移 last；遇到写库锁等临时错误，下个 tick 重试
                     if _warm_all_caches():
-                        last = _cache_sig()
+                        last = _heavy_sig()
             except Exception:
                 pass
             if _WARM_STOP.wait(interval):
@@ -284,9 +337,39 @@ def load_preview_of(row):
         return None
 
 
+def _thumb_key(row):
+    return hashlib.md5(("%s|%s|%s|%s" % (row["path"], row["mtime"], row["box"], THUMB_W)).encode()).hexdigest()[:16]
+
+
+# 缩略图字节内存 LRU（key 为 path|mtime|box 的内容哈希，永不因编辑旧缓存而脏读；1500 张约 40MB）
+_THUMB_BYTES = {}
+_THUMB_LOCK = threading.Lock()
+_THUMB_BYTES_MAX = 1500
+
+
+def thumb_bytes_of(row):
+    key = _thumb_key(row)
+    with _THUMB_LOCK:
+        b = _THUMB_BYTES.get(key)
+        if b is not None:
+            _THUMB_BYTES.pop(key, None)
+            _THUMB_BYTES[key] = b
+            return b
+    p = thumb_of(row)
+    if not p or not os.path.isfile(p):
+        return None
+    with open(p, "rb") as f:
+        b = f.read()
+    with _THUMB_LOCK:
+        _THUMB_BYTES[key] = b
+        while len(_THUMB_BYTES) > _THUMB_BYTES_MAX:
+            _THUMB_BYTES.pop(next(iter(_THUMB_BYTES)))
+    return b
+
+
 def thumb_of(row):
-    """生成/取缓存缩略图；有框就裁到鸟附近"""
-    key = hashlib.md5(("%s|%s|%s|%s" % (row["path"], row["mtime"], row["box"], THUMB_W)).encode()).hexdigest()[:16]
+    """生成/取缓存缩略图；有框就裁到鸟附近。原子写临时文件+os.replace，杜绝并发读到半截坏图。"""
+    key = _thumb_key(row)
     out = os.path.join(THUMB_DIR, key + ".jpg")
     if os.path.exists(out):
         return out
@@ -308,7 +391,22 @@ def thumb_of(row):
     sc = THUMB_W / float(max(1, w))
     if sc < 1:
         img = cv2.resize(img, (max(1, int(w * sc)), max(1, int(h * sc))), interpolation=cv2.INTER_AREA)
-    cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 84])[1].tofile(out)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 84])
+    if not ok:
+        return None
+    tmp = "%s.p%d_t%d.tmp" % (out, os.getpid(), threading.get_ident())
+    try:
+        buf.tofile(tmp)
+        os.replace(tmp, out)   # 原子替换；其它读者只会看到完整 JPEG
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        if os.path.exists(out):
+            return out   # 另一线程已写入同一内容的缓存
+        raise
     return out
 
 
@@ -521,16 +619,25 @@ def _build_where(a):
         args.append(vd)
 
     # 人工星级筛选：stars=0..5 精确（0=未标星）、star_min / star_max 区间
+    # stars 列迁移后 NOT NULL DEFAULT 0，直接用裸列使索引生效（不再 COALESCE 破坏索引）
     if _has_stars():
         sx = (a.get("stars") or "").strip()
         if sx.lstrip("-").isdigit() and 0 <= int(sx) <= 5:
-            where.append("COALESCE(p.stars,0)=?")
-            args.append(int(sx))
+            iv = int(sx)
+            # likelihood 选择性提示：第二参数必须是 SQL 字面常量（不能绑定 ?）。
+            # 已标星（stars>0）占比极低（通常 <1%），避免 SQLite 误走全表 score 索引过滤 1.2 万行。
+            where.append("likelihood(p.stars=?, 0.01)" if iv > 0 else "p.stars=?")
+            args.append(iv)
         for key, op in (("star_min", ">="), ("star_max", "<=")):
             sv = (a.get(key) or "").strip()
             if sv.lstrip("-").isdigit() and 0 <= int(sv) <= 5:
-                where.append("COALESCE(p.stars,0) %s ?" % op)
-                args.append(int(sv))
+                iv = int(sv)
+                if key == "star_min" and iv > 0:
+                    where.append("likelihood(p.stars >= ?, 0.01)")
+                    args.append(iv)
+                else:
+                    where.append("p.stars %s ?" % op)
+                    args.append(iv)
 
     d1, d2 = norm_date(a.get("date_from")), norm_date(a.get("date_to"))
     if d1:
@@ -772,23 +879,41 @@ ORDER_MAP = {
     "head": "p.q_head DESC NULLS LAST, p.id",
     "iso": "p.iso DESC NULLS LAST, p.id",
     "name": "p.name ASC",
-    "stars": "COALESCE(p.stars,0) DESC, p.score_final DESC NULLS LAST, p.score DESC NULLS LAST, p.id",
+    "stars": "p.stars DESC, p.score_final DESC NULLS LAST, p.score DESC NULLS LAST, p.id",
+    "species": "COALESCE(p.species_ai2,'') ASC, p.score_final DESC NULLS LAST, p.id",
 }
 
-# 老库可能尚未跑过 birddb.connect 补列，防御性检查 photos.stars 是否存在
+# 老库可能尚未跑过 birddb.connect 补列；3 秒 TTL 缓存，外部迁移/替换库后不会永久过期
 _stars_col_ok = {}
 
 
 def _has_stars():
+    ent = _stars_col_ok.get(DB)
+    now = time.time()
+    if ent is not None and now - ent[0] < 3.0:
+        return ent[1]
+    ok = False
     try:
-        if DB not in _stars_col_ok:
-            cc = sqlite3.connect(DB, timeout=10)
-            cols = {r[1] for r in cc.execute("PRAGMA table_info(photos)")}
-            cc.close()
-            _stars_col_ok[DB] = "stars" in cols
-        return _stars_col_ok[DB]
+        cc = sqlite3.connect(DB, timeout=10)
+        cols = {r[1] for r in cc.execute("PRAGMA table_info(photos)")}
+        cc.close()
+        ok = "stars" in cols
     except Exception:
-        return False
+        ok = False
+    _stars_col_ok[DB] = (now, ok)
+    return ok
+
+
+def _star_filter_error(a):
+    """校验 HTTP 星级筛选参数：非法参数明确 400 而不是静默忽略返回全量。"""
+    for key in ("stars", "star_min", "star_max"):
+        raw = (a.get(key) or "").strip()
+        if raw != "":
+            if not re.fullmatch(r"[0-5]", raw):
+                return "%s 必须是 0-5 的整数" % key
+            if not _has_stars():
+                return "数据库尚未包含 stars 列，请先迁移"
+    return None
 
 
 @app.route("/api/list")
@@ -805,19 +930,30 @@ def api_list():
     except ValueError:
         size = 60
 
+    _serr = _star_filter_error(a)
+    if _serr:
+        return jsonify({"ok": False, "msg": _serr}), 400
+
+    has_st = _has_stars()
     qkey = request.query_string.decode("utf-8", "replace")
-    sig_list = _cache_sig()
+    sig_list = (_WRITE_SEQ[0], _cache_sig(), has_st)
     _hit = _LIST_CACHE.get(qkey)
     if _hit is not None and _hit[0] == sig_list:
         _LIST_CACHE.pop(qkey, None)
         _LIST_CACHE[qkey] = _hit            # LRU 提升
-        _d = _hit[1]
-        return jsonify({"total": _d["total"], "page": _d["page"], "size": _d["size"],
-                        "model": _d["model"], "items": _d["items"],
-                        "ms": int((_t.time() - t0) * 1000)})
+        raw_b, gz_b = _hit[1], _hit[2]
+        if "gzip" in (request.headers.get("Accept-Encoding") or "").lower():
+            r = Response(gz_b, mimetype="application/json")
+            r.headers["Content-Encoding"] = "gzip"
+            r.headers["Vary"] = "Accept-Encoding"
+            return r
+        return Response(raw_b, mimetype="application/json")
 
     w, args, mk = _build_where(a)
-    order = ORDER_MAP.get((a.get("order") or "final").strip(), ORDER_MAP["final"])
+    okey = (a.get("order") or "final").strip()
+    order = ORDER_MAP.get(okey, ORDER_MAP["final"])
+    if okey == "stars" and not has_st:
+        order = ORDER_MAP["final"]   # 老库无 stars 列时安全回退默认排序
 
     c = con()
     total = c.execute(
@@ -841,7 +977,7 @@ def api_list():
                p.ai_protect_src,p.ai_rarity_src,p.ai_species_meta_at,
                %s AS stars, l.verdict,l.species
         FROM photos p LEFT JOIN labels l ON l.photo_id=p.id
-        %s ORDER BY %s LIMIT ? OFFSET ?""" % ("COALESCE(p.stars,0)" if _has_stars() else "0", w, order),
+        %s ORDER BY %s LIMIT ? OFFSET ?""" % ("p.stars" if has_st else "0", w, order),
         args + [size, (page - 1) * size]).fetchall()
     c.close()
 
@@ -895,16 +1031,35 @@ def api_list():
             "stars": d.get("stars") or 0,
             "sp_show": sp_show, "sp_p_show": sp_p_show,
         })
-    data = {"total": total, "page": page, "size": size, "model": mk, "items": items}
-    _LIST_CACHE[qkey] = (sig_list, data)
-    if len(_LIST_CACHE) > _LIST_CACHE_MAX:
+    data = {"total": total, "page": page, "size": size, "model": mk, "items": items,
+            "ms": int((_t.time() - t0) * 1000)}
+    raw_b = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    gz_b = gzip.compress(raw_b, compresslevel=4)
+    _LIST_CACHE[qkey] = (sig_list, raw_b, gz_b)
+    while len(_LIST_CACHE) > _LIST_CACHE_MAX:
         _LIST_CACHE.pop(next(iter(_LIST_CACHE)))
-    return jsonify({"total": total, "page": page, "size": size, "model": mk,
-                    "items": items, "ms": int((_t.time() - t0) * 1000)})
+    if "gzip" in (request.headers.get("Accept-Encoding") or "").lower():
+        r = Response(gz_b, mimetype="application/json")
+        r.headers["Content-Encoding"] = "gzip"
+        r.headers["Vary"] = "Accept-Encoding"
+        return r
+    return Response(raw_b, mimetype="application/json")
 
 
 @app.route("/api/detail/<int:pid>")
 def api_detail(pid):
+    dkey = (pid, _WRITE_SEQ[0], _cache_sig())
+    hit = _DETAIL_CACHE.get(dkey)
+    if hit is not None:
+        _DETAIL_CACHE.pop(dkey, None)
+        _DETAIL_CACHE[dkey] = hit
+        gz_b = hit
+        if "gzip" in (request.headers.get("Accept-Encoding") or "").lower():
+            r = Response(gz_b, mimetype="application/json")
+            r.headers["Content-Encoding"] = "gzip"
+            r.headers["Vary"] = "Accept-Encoding"
+            return r
+        return Response(gzip.decompress(gz_b), mimetype="application/json")
     c = con()
     p = c.execute("SELECT * FROM photos WHERE id=?", (pid,)).fetchone()
     if not p:
@@ -940,9 +1095,20 @@ def api_detail(pid):
         enhancements = PE.list_enhancements(DB, pid, limit=20)
     except Exception:
         enhancements = []
-    return jsonify({"ok": True, "photo": dict(p), "detections": dets,
-                    "labels": labels, "tools": tools, "arb": arb,
-                    "enhancements": enhancements})
+    payload = {"ok": True, "photo": dict(p), "detections": dets,
+               "labels": labels, "tools": tools, "arb": arb,
+               "enhancements": enhancements}
+    raw_b = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    gz_b = gzip.compress(raw_b, compresslevel=4)
+    _DETAIL_CACHE[dkey] = gz_b
+    while len(_DETAIL_CACHE) > 400:
+        _DETAIL_CACHE.pop(next(iter(_DETAIL_CACHE)))
+    if "gzip" in (request.headers.get("Accept-Encoding") or "").lower():
+        r = Response(gz_b, mimetype="application/json")
+        r.headers["Content-Encoding"] = "gzip"
+        r.headers["Vary"] = "Accept-Encoding"
+        return r
+    return Response(raw_b, mimetype="application/json")
 
 
 @app.route("/api/enhance", methods=["POST"])
@@ -1000,8 +1166,16 @@ def api_export():
     import csv
     import io
     a = request.args
+    _serr = _star_filter_error(a)
+    if _serr:
+        return jsonify({"ok": False, "msg": _serr}), 400
+    has_st = _has_stars()
     w, args, mk = _build_where(a)
-    order = ORDER_MAP.get((a.get("order") or "final").strip(), ORDER_MAP["final"])
+    okey = (a.get("order") or "final").strip()
+    order = ORDER_MAP.get(okey, ORDER_MAP["final"])
+    if okey == "stars" and not has_st:
+        order = ORDER_MAP["final"]
+    star_sel = ("p.stars" if has_st else "0") + " AS stars"
     c = con()
     rows = c.execute("""
         SELECT p.id,p.name,p.shot_at,p.group_id,p.status,p.score,p.score_final,p.box_long,
@@ -1012,9 +1186,9 @@ def api_export():
                p.action,p.flight_p,p.q_head,p.head_sharp,
                p.eye_l_vis,p.eye_r_vis,p.beak_vis,
                p.iso,p.shutter,p.fnum,p.focal,p.q_focus,p.conf,l.verdict,l.species,p.path,
-               %s AS stars
+               %s
         FROM photos p LEFT JOIN labels l ON l.photo_id=p.id
-        %s ORDER BY %s""" % ("COALESCE(p.stars,0)" if _has_stars() else "0", w, order), args).fetchall()
+        %s ORDER BY %s""" % (star_sel, w, order), args).fetchall()
     c.close()
     buf = io.StringIO()
     wr = csv.writer(buf)
@@ -1057,12 +1231,55 @@ def thumb(pid):
     if not r["online"]:
         return "源文件已失效（换卡或搬移）", 410
     try:
-        p = thumb_of(r)
+        b = thumb_bytes_of(r)
     except Exception:
-        p = None
-    if not p:
+        b = None
+    if not b:
         return "", 404
-    return send_file(p, mimetype="image/jpeg", max_age=604800)
+    # 直接返回字节并走内存 LRU（命中不再 send_file 打开文件句柄，0.1ms 级）
+    return Response(b, mimetype="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=604800"})
+
+
+@app.route("/api/thumbs_batch", methods=["POST"])
+def api_thumbs_batch():
+    """一次请求返回整页缩略图二进制包（替代 60 个独立 HTTP 请求）：
+    格式：uint32 count，随后 count 组 (uint32 photo_id, uint32 byte_len, bytes[jpeg])。"""
+    d = request.get_json(silent=True) or {}
+    raw_ids = d.get("ids") if isinstance(d.get("ids"), list) else []
+    raw_ids = raw_ids[:200]
+    ids = []
+    for x in raw_ids:
+        if isinstance(x, bool):
+            return jsonify({"ok": False, "msg": "非法 id"}), 400
+        try:
+            pid = int(x)
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({"ok": False, "msg": "非法 id"}), 400
+        if not (1 <= pid <= 9223372036854775807):
+            return jsonify({"ok": False, "msg": "非法 id"}), 400
+        ids.append(pid)
+    if not ids:
+        return Response(struct.pack("<I", 0), mimetype="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
+    qm = ",".join("?" * len(ids))
+    c = con()
+    rows = c.execute("SELECT id,path,ext,mtime,box,online,W,H FROM photos WHERE id IN (%s)" % qm, ids).fetchall()
+    c.close()
+    byid = {r["id"]: r for r in rows}
+    recs = []
+    for pid in ids:
+        r = byid.get(pid)
+        b = b""
+        if r and r["online"]:
+            try:
+                b = thumb_bytes_of(r) or b""
+            except Exception:
+                b = b""
+        recs.append(struct.pack("<II", pid, len(b)) + b)
+    out = struct.pack("<I", len(recs)) + b"".join(recs)
+    return Response(out, mimetype="application/octet-stream",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.route("/image/<int:pid>")
@@ -1087,30 +1304,119 @@ def image(pid):
     return send_file(p, mimetype="image/jpeg", max_age=604800)
 
 
+# 专用持久写连接（WAL + synchronous=NORMAL + 线程锁）：写事务立即提交、异常必回滚，
+# 既把星级写延迟降到亚毫秒，又杜绝每请求开关连接触发 checkpoint 尖峰或未关连接锁死全库。
+import atexit
+
+_WLOCK = threading.RLock()
+_WCON = {"con": None, "db": None}
+
+
+def _get_wcon():
+    c = _WCON["con"]
+    if c is not None and _WCON["db"] == DB:
+        return c
+    if c is not None:
+        try:
+            c.close()
+        except Exception:
+            pass
+    c = sqlite3.connect(DB, timeout=30, check_same_thread=False)
+    c.execute("PRAGMA busy_timeout=30000")
+    c.execute("PRAGMA synchronous=NORMAL")
+    _WCON["con"] = c
+    _WCON["db"] = DB
+    return c
+
+
+def _close_wcon():
+    with _WLOCK:
+        if _WCON["con"] is not None:
+            try:
+                _WCON["con"].close()
+            except Exception:
+                pass
+            _WCON["con"] = None
+            _WCON["db"] = None
+
+
+atexit.register(_close_wcon)
+
+
+def _writer_run(work):
+    with _WLOCK:
+        # 生产默认库走常驻写连接（0.04ms/次、无开关库 checkpoint 尖峰）；
+        # 测试临时库或其它 --db 路径用「用完即关」，避免 Windows 下打开句柄阻止临时目录删除。
+        if os.path.abspath(DB) != os.path.abspath(DEFAULT_DB):
+            c = sqlite3.connect(DB, timeout=30)
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute("PRAGMA busy_timeout=30000")
+            try:
+                res = work(c)
+                c.commit()
+                return res
+            except Exception:
+                try:
+                    c.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                c.close()
+        c = _get_wcon()
+        try:
+            res = work(c)
+            c.commit()
+            return res
+        except Exception:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            raise
+
+
+def _valid_pid(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        pid = v
+    elif isinstance(v, str) and re.fullmatch(r"[0-9]{1,19}", v.strip()):
+        pid = int(v.strip())
+    else:
+        return None
+    return pid if 1 <= pid <= 9223372036854775807 else None
+
+
 @app.route("/api/label", methods=["POST"])
 def api_label():
-    d = request.get_json(force=True)
-    pid = int(d["id"])
+    d = request.get_json(force=True, silent=True) or {}
+    pid = _valid_pid(d.get("id"))
+    if pid is None:
+        return jsonify({"ok": False, "msg": "非法照片 id"}), 400
     v = (d.get("verdict") or "").strip()
     has_sp = "species" in d
     sp = (d.get("species") or "").strip() if has_sp else None
     reason = (d.get("reason") or "").strip()
-    c = con()
-    if not v and not sp:
-        # 清除：直接删行（旧实现前端总带自动物种，导致“清除”变成仅写回一个模型猜测的 labels 行）
-        c.execute("DELETE FROM labels WHERE photo_id=?", (pid,))
-    else:
-        if not has_sp:
-            old = c.execute("SELECT species FROM labels WHERE photo_id=?", (pid,)).fetchone()
-            sp = old["species"] if old else None
-        c.execute("""INSERT INTO labels(photo_id,species,verdict,reason,by,at) VALUES(?,?,?,?,?,?)
-                     ON CONFLICT(photo_id) DO UPDATE SET
-                       species=excluded.species, verdict=excluded.verdict,
-                       reason=excluded.reason, by=excluded.by, at=excluded.at""",
-                  (pid, sp or None, v or None, reason or None, "viewer",
-                   datetime.now().isoformat(timespec='seconds')))
-    c.commit()
-    c.close()
+
+    def _do(c):
+        if not v and not sp:
+            c.execute("DELETE FROM labels WHERE photo_id=?", (pid,))
+        else:
+            real_sp = sp
+            if not has_sp:
+                old = c.execute("SELECT species FROM labels WHERE photo_id=?", (pid,)).fetchone()
+                real_sp = old[0] if old else None
+            c.execute("""INSERT INTO labels(photo_id,species,verdict,reason,by,at) VALUES(?,?,?,?,?,?)
+                         ON CONFLICT(photo_id) DO UPDATE SET
+                           species=excluded.species, verdict=excluded.verdict,
+                           reason=excluded.reason, by=excluded.by, at=excluded.at""",
+                      (pid, real_sp or None, v or None, reason or None, "viewer",
+                       datetime.now().isoformat(timespec='seconds')))
+        return True
+
+    _writer_run(_do)
+    _after_db_write(star_only=False)
     return jsonify({"ok": True})
 
 
@@ -1120,31 +1426,39 @@ def api_label():
 def api_star():
     d = request.get_json(force=True, silent=True) or {}
     if d.get("id") is not None:
-        ids = [d["id"]]
+        raw_ids = [d["id"]]
     elif isinstance(d.get("ids"), list):
-        ids = d["ids"]
+        raw_ids = d["ids"][:500]     # 先截断再逐个校验，防止先 int() 爆栈/溢出
     else:
-        ids = []
-    try:
-        ids = [int(x) for x in ids][:500]
-        st = int(d.get("stars"))
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "msg": "id / stars 参数格式错误"}), 400
-    if not ids or st not in (0, 1, 2, 3, 4, 5):
-        return jsonify({"ok": False, "msg": "缺少有效照片 id，或星级不在 0-5 之间"}), 400
+        raw_ids = []
+    ids = [_valid_pid(x) for x in raw_ids]
+    if not ids or any(pid is None for pid in ids):
+        return jsonify({"ok": False, "msg": "id 必须是 1 到 2^63-1 之间的整数"}), 400
+    raw_st = d.get("stars")
+    st = None
+    if isinstance(raw_st, int) and not isinstance(raw_st, bool) and 0 <= raw_st <= 5:
+        st = raw_st
+    elif isinstance(raw_st, str) and re.fullmatch(r"[0-5]", raw_st.strip()):
+        st = int(raw_st.strip())
+    if st is None:
+        return jsonify({"ok": False, "msg": "stars 必须是 0-5 的整数"}), 400
     if not _has_stars():
-        # 触发 MIGRATE_COLS 自动补列
         birddb.connect(DB).close()
-        _stars_col_ok[DB] = True
+        _stars_col_ok.pop(DB, None)
+        if not _has_stars():
+            return jsonify({"ok": False, "msg": "数据库缺少 stars 列且自动迁移失败"}), 500
     now = datetime.now().isoformat(timespec="seconds")
-    c = con()
-    found = 0
-    for pid in ids:
-        cur = c.execute("UPDATE photos SET stars=?, star_at=? WHERE id=?",
-                        (st, now if st > 0 else None, pid))
-        found += cur.rowcount or 0
-    c.commit()
-    c.close()
+    qm = ",".join("?" * len(ids))
+
+    def _do(c):
+        cur = c.execute("UPDATE photos SET stars=?, star_at=? WHERE id IN (%s)" % qm,
+                        [st, now if st > 0 else None] + ids)
+        return cur.rowcount or 0
+
+    found = _writer_run(_do)
+    if found == 0:
+        return jsonify({"ok": False, "msg": "指定照片 id 不存在", "updated": 0}), 404
+    _after_db_write(star_only=True)
     return jsonify({"ok": True, "stars": st, "updated": found, "ids": ids})
 
 
@@ -1153,9 +1467,11 @@ def api_star_stats():
     counts = {str(i): 0 for i in range(6)}
     if _has_stars():
         c = con()
-        for k, n in c.execute("SELECT COALESCE(stars,0) s, COUNT(*) n FROM photos WHERE online=1 GROUP BY s"):
-            counts[str(int(k or 0))] = n
-        c.close()
+        try:
+            for k, n in c.execute("SELECT IFNULL(stars,0) s, COUNT(*) n FROM photos WHERE online=1 GROUP BY s"):
+                counts[str(int(k or 0))] = n
+        finally:
+            c.close()
     total_starred = sum(n for k, n in counts.items() if k != "0")
     return jsonify({"ok": True, "counts": counts, "total_starred": total_starred})
 
@@ -1170,9 +1486,14 @@ def starred_album_html():
         min_stars = 1
     order = request.args.get("order", "stars")
     per_page = 1 if request.args.get("per_page") == "1" else 2
-    rows = SA.load_starred(DB, min_stars=min_stars, group_by=order)
-    html = SA.build_album_html(rows, min_stars=min_stars, per_page=per_page, group_by=order)
+    # 老库无 stars 列时 load_starred 返回 []（不会 500）；在线预览直接用 /image 缓存 URL + 懒加载，秒开
+    rows = SA.load_starred(DB, min_stars=min_stars, group_by=order, max_n=SA.MAX_EXPORT_N)
+    uris = {r["id"]: "/image/%d?kind=crop&pad=0.32&max=1200" % r["id"] for r in rows}
+    html = SA.build_album_html(rows, min_stars=min_stars, per_page=per_page, group_by=order, uris=uris)
     return Response(html, mimetype="text/html; charset=utf-8")
+
+
+_PDF_EXPORT_LOCK = threading.Lock()
 
 
 @app.route("/api/starred.pdf")
@@ -1185,17 +1506,33 @@ def api_starred_pdf():
     except ValueError:
         min_stars = 1
     order = request.args.get("order", "stars")
+    if order not in ("stars", "species", "time"):
+        order = "stars"
     per_page = 1 if request.args.get("per_page") == "1" else 2
-    rows = SA.load_starred(DB, min_stars=min_stars, group_by=order)
-    if not rows:
-        return jsonify({"ok": False, "msg": "还没有符合条件的星标照片（请先给照片标 1-5 星）"}), 400
-    out_dir = os.path.join(HERE, "_starred_album")
-    os.makedirs(out_dir, exist_ok=True)
-    fn = "星标精选集_%s星以上_%s.pdf" % ("%d" % min_stars, datetime.now().strftime("%Y%m%d_%H%M%S"))
-    out_pdf = os.path.join(out_dir, fn)
-    SA.export_pdf(DB, out_pdf, min_stars=min_stars, order=order, per_page=per_page)
-    return send_file(out_pdf, mimetype="application/pdf", as_attachment=True,
-                     download_name=fn)
+    if not _PDF_EXPORT_LOCK.acquire(blocking=False):
+        return jsonify({"ok": False, "msg": "已有精选集正在生成中，请稍候再试"}), 409
+    try:
+        rows = SA.load_starred(DB, min_stars=min_stars, group_by=order, max_n=SA.MAX_EXPORT_N)
+        if not rows:
+            return jsonify({"ok": False, "msg": "还没有符合条件的星标照片（请先给照片标 1-5 星）"}), 400
+        out_dir = os.path.join(HERE, "_starred_album")
+        os.makedirs(out_dir, exist_ok=True)
+        # 时间到秒+随机后缀防同秒覆盖；仅保留最近 20 份 PDF，避免磁盘无限堆积
+        fn = "星标精选集_%d星以上_%s_%s.pdf" % (min_stars, datetime.now().strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:6])
+        out_pdf = os.path.join(out_dir, fn)
+        SA.export_pdf(DB, out_pdf, min_stars=min_stars, order=order, per_page=per_page, keep_html=False)
+        try:
+            pdfs = sorted((x for x in os.listdir(out_dir) if x.endswith(".pdf")),
+                          key=lambda x: os.path.getmtime(os.path.join(out_dir, x)), reverse=True)
+            for old in pdfs[20:]:
+                os.remove(os.path.join(out_dir, old))
+        except OSError:
+            pass
+        return send_file(out_pdf, mimetype="application/pdf", as_attachment=True, download_name=fn)
+    except Exception as e:
+        return jsonify({"ok": False, "msg": "生成 PDF 失败：%s" % str(e)[:120]}), 500
+    finally:
+        _PDF_EXPORT_LOCK.release()
 
 
 @app.route("/api/knowledge")
@@ -1507,6 +1844,11 @@ def main():
         return
     DB = a.db
     THUMB_W = a.thumb
+    # 启动即完成幂等迁移（stars/star_at 列与排序/星级覆盖索引），避免老库直接访问 order=stars 500
+    try:
+        birddb.connect(DB).close()
+    except Exception as e:
+        print("[migrate] 启动补列/索引告警：%s" % e)
     print("鸟片库查看器 v%s  http://%s:%d" % (VERSION, a.host, a.port))
     print("数据库 %s" % os.path.abspath(DB))
     print("组件版本 viewer.py %s" % COMPONENTS.get("viewer.py", "?"))
@@ -1521,9 +1863,17 @@ def main():
     print("[cache] 磁盘缓存预载 %d/%d（%d 缺失，后台构建；%.1f ms）" % (
         _loaded, _loaded + _missing, _missing, (time.perf_counter() - _tw) * 1000))
     if not a.no_cache_warmer:
-        # 缺失项后台建，不再让 app.run 之前同步等 1.5s；首次请求若撞上未建完会自行构建。
+        # 缺失项后台建，不再让服务启动前同步等 1.5s；首次请求若撞上未建完会自行构建。
         _start_cache_warmer()
-    app.run(host=a.host, port=a.port, debug=False, threaded=True)
+    # v3.11.1：优先用生产级 WSGI waitress（固定线程池 + HTTP/1.1 keep-alive 连接复用），
+    # 替代 Werkzeug dev server 的「每连接新建线程 + HTTP/1.0 Connection: close」模型。
+    try:
+        from waitress import serve as _wserve
+        print("[server] waitress 多线程 + HTTP/1.1 keep-alive 启动（threads=8）")
+        _wserve(app, host=a.host, port=a.port, threads=8, channel_timeout=60,
+                connection_limit=200, cleanup_interval=10)
+    except ImportError:
+        app.run(host=a.host, port=a.port, debug=False, threaded=True)
 
 
 if __name__ == "__main__":
