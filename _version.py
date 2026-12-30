@@ -4,8 +4,10 @@
 版本号规则见 CHANGELOG.md 第一节。
 """
 PROJECT = "鸟片库 · 拍鸟照片整理流水线"
-VERSION = "3.11.1"
-RELEASE_DATE = "2026-12-29"
+VERSION = "3.11.2"
+RELEASE_DATE = "2026-12-30"
+# 页面/项目可见的版本与更新日期时间徽章（单一真相源；改页面时同步更新）
+APP_UPDATED_AT = "2026-12-30 20:10"
 SCHEMA_VERSION = 14         # v3.11.0：photos.stars / star_at 人工星级两列（MIGRATE_COLS 幂等补列，无新表）
 STATUS = "stable"
 
@@ -13,7 +15,7 @@ STATUS = "stable"
 COMPONENTS = {
     # ---- 核心 ----
     "birddb.py": "2.8.1",          # v3.11.1 补常用排序/星级覆盖复合索引（消除万行级 TEMP B-TREE）
-    "viewer.py": "3.5.1",          # v3.11.1 写锁泄漏/老库/参数校验修复、waitress keep-alive、常驻写连接、批量缩略图与 LRU
+    "viewer.py": "3.5.2",          # v3.11.2 页面版本与更新时间徽章（APP_UPDATED_AT 单一常量驱动）
     "starred_album.py": "1.0.1",   # v3.11.1 导出互斥/上限/并发解码/临时HTML清理/在线预览走缓存URL秒开
     "photo_enhance.py": "1.1.1",   # showcase 链接/prefix、只读成片查询等审计修复（v3.10.0）
     "final_score.py": "1.1.0",     # 失格清理 + 与 pipeline 资格一致（v3.10.0）
@@ -42,7 +44,7 @@ COMPONENTS = {
     "species_meta.py": "1.0.0",    # 新增：查表替代 AI 猜（B4/B7）
     "birdbench.py": "1.0.0",       # 新增：真值基准（P2-1）
     "group_audit.py": "1.0.0",     # 新增：连拍分组质量审计与拆分
-    "ai_agent_bridge.py": "1.2.0", # Agent 视觉判断桥接（已判完 1174 张）
+    "ai_agent_bridge.py": "1.2.1", # v3.11.2 修复连续导出多批重复分配组/覆盖未写结果批次
     "hash_fill.py": "1.1.0",       # 新增：SHA256/MD5 内容哈希
     "exif_fill.py": "1.1.0",       # 新增：补 focal/aperture/lens/W/H
     "topiq_score.py": "1.2.0",     # 可选 ONNX Runtime 后端（v3.9.0）

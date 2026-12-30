@@ -30,7 +30,7 @@
 
 ---
 
-## 常用命令速查（v3.11.1）
+## 常用命令速查（v3.11.2）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"

@@ -109,23 +109,21 @@ def cmd_export(a):
     all_groups = pending_groups(con)
 
     # 修复：原来按 (batch-1)*N 算起点，前面导入后待处理减少，起点会越界。
-    # 现在改为「取还没导出过 result.json 的前 N 组」。
-    done_batches = set()
+    # 现在改为「取尚未在任何 task.json 中出现过的前 N 组」——
+    # 这样即使一次连续导出多个批次（并行交给多个 Agent），也不会重复分配同一批组。
+    already = set()
     if os.path.isdir(WORK):
         for d in os.listdir(WORK):
-            if d.startswith("batch_") and os.path.isfile(
-                    os.path.join(WORK, d, "result.json")):
-                done_batches.add(d)
-    already = set()
-    for d in done_batches:
-        tp = os.path.join(WORK, d, "task.json")
-        if os.path.isfile(tp):
-            try:
-                t = json.load(open(tp, encoding="utf-8"))
-                for x in t.get("tasks") or []:
-                    already.add(x["group_id"])
-            except Exception:
-                pass
+            if not d.startswith("batch_"):
+                continue
+            tp = os.path.join(WORK, d, "task.json")
+            if os.path.isfile(tp):
+                try:
+                    t = json.load(open(tp, encoding="utf-8"))
+                    for x in t.get("tasks") or []:
+                        already.add(x["group_id"])
+                except Exception:
+                    pass
 
     remain = [g for g in all_groups if g["gid"] not in already]
     if not remain:
@@ -134,13 +132,11 @@ def cmd_export(a):
         con.close()
         return
 
-    # 自动选一个没被占用的批号
+    # 自动选一个没被占用的批号（以 task.json 为准，避免已导出但尚未写 result.json 的批次被覆盖）
     batch_no = a.batch
-    if os.path.isdir(os.path.join(WORK, "batch_%d" % batch_no)) and \
-            os.path.isfile(os.path.join(WORK, "batch_%d" % batch_no, "result.json")):
+    if os.path.isfile(os.path.join(WORK, "batch_%d" % batch_no, "task.json")):
         batch_no = 1
-        while os.path.isdir(os.path.join(WORK, "batch_%d" % batch_no)) and \
-                os.path.isfile(os.path.join(WORK, "batch_%d" % batch_no, "result.json")):
+        while os.path.isfile(os.path.join(WORK, "batch_%d" % batch_no, "task.json")):
             batch_no += 1
 
     gids = remain[:a.groups_per_batch]

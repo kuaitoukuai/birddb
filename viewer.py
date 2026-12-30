@@ -477,8 +477,10 @@ def index():
 
     每次请求都读盘：开发时改 HTML/CSS/JS 刷新即生效，不用重启 viewer。
     """
-    page = load_page().replace("__VER__", VERSION).replace(
-        "__DB__", os.path.basename(DEFAULT_DB))
+    from _version import APP_UPDATED_AT
+    page = (load_page().replace("__VER__", VERSION)
+            .replace("__UPDATED__", APP_UPDATED_AT)
+            .replace("__DB__", os.path.basename(DEFAULT_DB)))
     return Response(page, mimetype="text/html")
 
 
