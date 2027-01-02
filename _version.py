@@ -4,10 +4,10 @@
 版本号规则见 CHANGELOG.md 第一节。
 """
 PROJECT = "鸟片库 · 拍鸟照片整理流水线"
-VERSION = "3.11.2"
-RELEASE_DATE = "2026-12-30"
+VERSION = "3.11.3"
+RELEASE_DATE = "2027-01-02"
 # 页面/项目可见的版本与更新日期时间徽章（单一真相源；改页面时同步更新）
-APP_UPDATED_AT = "2026-12-30 20:10"
+APP_UPDATED_AT = "2027-01-02 10:04"
 SCHEMA_VERSION = 14         # v3.11.0：photos.stars / star_at 人工星级两列（MIGRATE_COLS 幂等补列，无新表）
 STATUS = "stable"
 

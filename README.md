@@ -26,11 +26,12 @@
 - **v3.9.0 P1–P4 落地**：① YOLO/BirdTrace/TOPIQ 可选 `--onnx`（ORT；OpenVINO 实验更快，默认 PT 不变）；② `birddb-rs 0.3.0` 原生写回 `group`/`score`，`birddb.py` `--engine auto` 自动派发（golden 全库 0 差异）；③ RawTherapee 5.13 真 RAW 开发包装 + 12 张 A/B；④ x4plus 支持 `--device auto|cpu|cuda` 与 `showcase` 精选流程，完成 SwinIR-M/SPAN CPU 实测对照（默认仍 x4v3）
 - **v3.10.0 全面审计 + 极限加速**：修 fresh-init 缺列、scan 源变污染旧标注/评分、pipeline `--db` 未生效、组内美学并列全员 100、旧 score_final 残留、清除标注不删/覆盖人工物种、label 同名写错、EXIF `--force` 不覆盖、看板口径混用、默认首屏空列表等 20+ 真 Bug；新增主列表复合索引 `(online,status,score_final DESC,score DESC,id)`（SQL 110→1.04ms=106×）、看板读模型落盘+启动预热（meta/report/stats/species/calendar CPU 0.4–1.1ms）、`/api/list` LRU、scan 改 `os.scandir` 并行（80.8s→0.85s 遍历≈95×，完整 scan 1.4s）、final_score 窄查询 2.2→0.77s
 - **v3.11.0 人工星级 1–5 与星标精选 PDF**：新增 `photos.stars / star_at`（schema v14，MIGRATE_COLS 幂等补列）；卡片直接点星、大图点星或按 `1`–`5` 打星（`0` 清除、`F` 适应、`Z` 1:1），左侧星级筛选、顶栏按星级排序、CSV 含星级；顶栏 `⭐ 星标精选` 一键导出带封面/目录的 A4 PDF 精选集（`starred_album.py`）。本版同时完成生产库新批次入库（USB 12-27/28、12-26 卡）、19 个疑似错种 40 组 AI 复核（有效物种 66→51）与棕腹仙鹟 5 帧连拍互证救回
+- **v3.11.3 WB 视觉大模型两轮复核**：用 WorkBuddy 通道 DeepSeek-V4.1-Flash 对 93 组 / 500 张疑似错种照片盲评，再对 60 个分歧组做多帧+提亮仲裁；最终改判 56 组 / 333 张（47 组真改判、5 组→无法判断、4 组小白鹭→白鹭名称规范化），并同步刷新保护级别、稀有度、知识库、`score_final`、新批次报表与物种时间表；报告见 `../物种复核_WB积分模型_20270102.md`（交付目录）。
 - **v3.11.1 审计修 Bug 与百倍级提速**：双路审计修 P0 弹窗键盘穿透、超大 id 写锁泄漏（曾锁库 32s）、星级响应乱序、`loadDetail`/`load` 竞态、老库无 stars 列 500 等 15 项 Bug；服务端优先用 `waitress`（固定线程池 + HTTP/1.1 keep-alive，未装时回退自带 server）+ 常驻写连接（打星写 ~750ms→0.73ms）+ 5 个排序/星级覆盖索引与 `likelihood`（排序 SQL 160–200ms→0.03ms）+ `/api/thumbs_batch` 二进制缩略图包与内存 LRU + 前端 SWR 页缓存/ObjectURL 缩略图缓存（重复浏览约 4ms）+ 列表/详情预序列化 gzip（91KB→7.5KB）+ 大图 1200px 首显按需升 2400px
 
 ---
 
-## 常用命令速查（v3.11.2）
+## 常用命令速查（v3.11.3）
 
 ```bash
 PY="C:/Users/admin/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
